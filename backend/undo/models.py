@@ -14,6 +14,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Boolean,
     Integer,
     String,
     Text,
@@ -111,6 +112,8 @@ class Case(Base):
     dispute_ref: Mapped[str | None] = mapped_column(String(64), nullable=True)
     escalation_ref: Mapped[str | None] = mapped_column(String(64), nullable=True)
     reminders: Mapped[int] = mapped_column(Integer, default=0)
+    # Set when an action kept failing; the partner's support team should look.
+    needs_attention: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
     created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, onupdate=utcnow)
@@ -207,3 +210,19 @@ class IdempotencyKey(Base):
     request_hash: Mapped[str] = mapped_column(String(64))
     response: Mapped[dict[str, Any]] = mapped_column()
     created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow)
+
+
+class FraudReport(Base):
+    """A user described fraud rather than a typo. Routed to the partner's fraud team, never automated."""
+
+    __tablename__ = "fraud_reports"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    partner_id: Mapped[str] = mapped_column(ForeignKey("partners.id"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    message: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)  # open | in_review | closed
+    assigned_to: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    resolution: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow, onupdate=utcnow)

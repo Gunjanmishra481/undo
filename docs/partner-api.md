@@ -174,6 +174,20 @@ With `Authorization: Bearer <api_key>`:
 - `POST /v1/cases` with `{"user_id": "...", "message": "..."}`: open a case on a user's behalf. Send `Idempotency-Key` to make retries safe.
 - `GET /v1/cases?user_id=...` and `GET /v1/cases/{id}`: read cases, for example for your support tools.
 
+## 6. The ops console for your support staff
+
+Your support portal opens `https://undo.example.com/ops?token=<staff-jwt>`, where the staff token is HS256-signed with `user_token_secret`:
+
+| Claim | Value |
+| --- | --- |
+| `iss` | your `partner_id` |
+| `sub` | the staff member's ID or email (it's recorded on every note and action) |
+| `aud` | `"undo-ops"` (user tokens are rejected here, and staff tokens on user routes) |
+| `role` | `"agent"`: read, add notes, retry failed actions, handle fraud reports and webhooks. `"admin"`: everything an agent can do, plus closing cases. |
+| `iat`, `exp` | at most 12 hours apart |
+
+Staff see only your own partner's cases. They can never approve a money action for a user.
+
 ## Guarantees
 
 - **Nothing happens without the user's tap.** Undo calls collect requests, disputes and escalations only after the user approves that step in the Undo screen.

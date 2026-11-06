@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { api, initToken, setToken, type Case, type Health } from './api'
 import Demo from './Demo'
 import Logo from './Logo'
+import Ops from './Ops'
 import RecipientPage from './Recipient'
 import UserApp from './UserApp'
 
@@ -9,6 +10,7 @@ import UserApp from './UserApp'
 //   /                   the user's screen (opened from the partner app with ?token=...)
 //   /demo               presenter view: user phone, recipient phone, behind the scenes (sandbox)
 //   /recipient/<id>     the recipient's phone alone (sandbox)
+//   /ops                the ops console for the partner's support staff
 export default function App() {
   const path = window.location.pathname
   const [token, setTok] = useState<string | null>(() => initToken())
@@ -21,6 +23,7 @@ export default function App() {
 
   if (path.startsWith('/recipient/')) return <RecipientPage requestId={path.split('/')[2]} />
   if (path === '/demo') return <Demo />
+  if (path === '/ops') return <Ops />
 
   const signIn = async () => {
     const s = await api.sandboxSession()

@@ -32,6 +32,7 @@ from .llm import make_llm
 from .models import IdempotencyKey, Partner, Timer, utcnow
 from .partners.base import PartnerError
 from .partners.sandbox import SandboxBank, sandbox_partner_router
+from .ops import Forbidden, OpsService
 from .runtime import AdapterRegistry, WebhookSender, Worker
 
 log = logging.getLogger("undo.app")
@@ -58,12 +59,32 @@ class SandboxSessionIn(BaseModel):
     reset: bool = True
 
 
+class SandboxOpsSessionIn(BaseModel):
+    staff: str = Field(default="asha@support", min_length=1, max_length=128)
+    role: str = Field(default="admin", pattern="^(agent|admin)$")
+
+
+class NoteIn(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class CloseIn(BaseModel):
+    outcome: str
+    note: str = Field(min_length=3, max_length=2000)
+
+
+class FraudUpdateIn(BaseModel):
+    status: str
+    resolution: str | None = Field(default=None, max_length=2000)
+
+
 @dataclass
 class Services:
     settings: Settings
     engine: Engine
     worker: Worker
     bank: SandboxBank | None
+    ops: OpsService
 
 
 def build_services(cfg: Settings, http_client=None, schema: bool = True) -> Services:
@@ -73,7 +94,8 @@ def build_services(cfg: Settings, http_client=None, schema: bool = True) -> Serv
     sessions = session_factory(db)
     bank = SandboxBank() if cfg.sandbox else None
     engine = Engine(sessions, make_llm(), AdapterRegistry(bank, http_client), cfg)
-    worker = Worker(engine, WebhookSender(sessions, http_client), cfg.worker_interval)
+    sender = WebhookSender(sessions, http_client)
+    worker = Worker(engine, sender, cfg.worker_interval)
     if bank:
         ensure_sandbox_partner(engine)
 
@@ -83,7 +105,7 @@ def build_services(cfg: Settings, http_client=None, schema: bool = True) -> Serv
             engine.handle_partner_event(partner, event_id, event_type, data)
 
         bank.event_sink = sink
-    return Services(cfg, engine, worker, bank)
+    return Services(cfg, engine, worker, bank, OpsService(engine, sender))
 
 
 def ensure_sandbox_partner(engine: Engine) -> Partner:
@@ -122,6 +144,10 @@ def create_app(services: Services | None = None) -> FastAPI:
     async def _na(_r, e):
         return JSONResponse({"detail": str(e)}, status_code=409)
 
+    @app.exception_handler(Forbidden)
+    async def _fb(_r, e):
+        return JSONResponse({"detail": str(e)}, status_code=403)
+
     @app.exception_handler(PartnerError)
     async def _pe(_r, e):
         log.warning("partner error: %s", e)
@@ -159,6 +185,27 @@ def create_app(services: Services | None = None) -> FastAPI:
             raise HTTPException(401, f"Invalid user token: {e}")
         return UserCtx(p, user)
 
+    @dataclass
+    class StaffCtx:
+        partner: Partner
+        staff: str
+        role: str
+
+    def staff_from_token(authorization: str | None = Header(None)) -> StaffCtx:
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(401, "Missing staff token")
+        token = authorization.removeprefix("Bearer ").strip()
+        try:
+            partner_id = security.read_unverified_issuer(token)
+            with engine.sessions() as s:
+                p = s.get(Partner, partner_id)
+            if not p or p.status != "active":
+                raise security.TokenError("Unknown partner")
+            staff, role = security.verify_staff_token(token, p.user_token_secret, p.id, cfg.max_user_token_seconds * 12)
+        except security.TokenError as e:
+            raise HTTPException(401, f"Invalid staff token: {e}")
+        return StaffCtx(p, staff, role)
+
     # ---------------- health ----------------
 
     @app.get("/api/health")
@@ -190,6 +237,55 @@ def create_app(services: Services | None = None) -> FastAPI:
     @app.post("/v1/me/proposals/{proposal_id}/reject")
     def reject(proposal_id: str, ctx: UserCtx = Depends(user_from_token)):
         return engine.decide(ctx.partner, ctx.user, proposal_id, approve=False)
+
+    # ---------------- ops console (partner support staff) ----------------
+
+    ops = svc.ops
+
+    @app.get("/v1/ops/me")
+    def ops_me(ctx: StaffCtx = Depends(staff_from_token)):
+        return {"staff": ctx.staff, "role": ctx.role, "partner": ctx.partner.name}
+
+    @app.get("/v1/ops/summary")
+    def ops_summary(ctx: StaffCtx = Depends(staff_from_token)):
+        return ops.summary(ctx.partner)
+
+    @app.get("/v1/ops/cases")
+    def ops_cases(state: str | None = None, q: str | None = None, attention: bool = False, limit: int = 50,
+                  offset: int = 0, ctx: StaffCtx = Depends(staff_from_token)):
+        return ops.list_cases(ctx.partner, state, q, attention, limit, offset)
+
+    @app.get("/v1/ops/cases/{case_id}")
+    def ops_case(case_id: str, ctx: StaffCtx = Depends(staff_from_token)):
+        return ops.case_detail(ctx.partner, case_id)
+
+    @app.post("/v1/ops/cases/{case_id}/notes")
+    def ops_note(case_id: str, body: NoteIn, ctx: StaffCtx = Depends(staff_from_token)):
+        return ops.add_note(ctx.partner, ctx.staff, case_id, body.text)
+
+    @app.post("/v1/ops/cases/{case_id}/retry")
+    def ops_retry(case_id: str, ctx: StaffCtx = Depends(staff_from_token)):
+        return ops.retry(ctx.partner, ctx.staff, case_id)
+
+    @app.post("/v1/ops/cases/{case_id}/close")
+    def ops_close(case_id: str, body: CloseIn, ctx: StaffCtx = Depends(staff_from_token)):
+        return ops.close(ctx.partner, ctx.staff, ctx.role, case_id, body.outcome, body.note)
+
+    @app.get("/v1/ops/fraud-reports")
+    def ops_fraud(status: str | None = None, ctx: StaffCtx = Depends(staff_from_token)):
+        return ops.fraud_reports(ctx.partner, status)
+
+    @app.post("/v1/ops/fraud-reports/{report_id}")
+    def ops_fraud_update(report_id: str, body: FraudUpdateIn, ctx: StaffCtx = Depends(staff_from_token)):
+        return ops.update_fraud(ctx.partner, ctx.staff, report_id, body.status, body.resolution)
+
+    @app.get("/v1/ops/webhooks")
+    def ops_webhooks(status: str | None = None, ctx: StaffCtx = Depends(staff_from_token)):
+        return ops.webhooks(ctx.partner, status)
+
+    @app.post("/v1/ops/webhooks/{delivery_id}/redeliver")
+    def ops_redeliver(delivery_id: str, ctx: StaffCtx = Depends(staff_from_token)):
+        return ops.redeliver(ctx.partner, delivery_id)
 
     # ---------------- partner servers ----------------
 
@@ -245,6 +341,13 @@ def create_app(services: Services | None = None) -> FastAPI:
                 bank.reset_user(body.user)
             return {"token": security.issue_user_token(p.id, p.user_token_secret, body.user, ttl=3600),
                     "user": body.user, "partner": p.name}
+
+        @app.post("/sandbox/ops-session")
+        def sandbox_ops_session(body: SandboxOpsSessionIn):
+            """Stands in for the partner's SSO: signs a support agent into the ops console."""
+            p = sandbox_partner()
+            return {"token": security.issue_staff_token(p.id, p.user_token_secret, body.staff, body.role, ttl=8 * 3600),
+                    "staff": body.staff, "role": body.role, "partner": p.name}
 
         @app.get("/sandbox/recipient/{request_id}")
         def sandbox_recipient(request_id: str):

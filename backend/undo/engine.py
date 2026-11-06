@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from .agent import build_agent
 from .config import Settings
 from .llm import OfflineLLM, fill
-from .models import AuditEvent, Case, InboundEvent, Partner, Proposal, Timer, User, WebhookDelivery, utcnow
+from .models import AuditEvent, Case, FraudReport, InboundEvent, Partner, Proposal, Timer, User, WebhookDelivery, utcnow
 from .money import mask_handle, rupees
 from .partners.base import PartnerAdapter
 from .security import new_case_id, new_id
@@ -141,6 +141,7 @@ class Engine:
             "reminders": case.reminders,
             "next_followup_at": next_followup.isoformat() if next_followup else None,
             "closed_reason": case.closed_reason,
+            "needs_attention": case.needs_attention,
             "proposals": [
                 {"id": p.id, "kind": p.kind, "title": p.title, "body": p.body, "status": p.status,
                  "created_at": p.created_at.isoformat(),
@@ -196,7 +197,10 @@ class Engine:
         with self.sessions.begin() as s:
             user = self.get_user(s, partner, external_user)
             if outcome == "fraud":
-                self._webhook(s, partner.id, "user.fraud_reported", {"user_id": external_user, "message": message})
+                report = FraudReport(id=new_id("frd"), partner_id=partner.id, user_id=user.id, message=message)
+                s.add(report)
+                self._webhook(s, partner.id, "user.fraud_reported",
+                              {"report_id": report.id, "user_id": external_user, "message": message})
                 return {"case": None, "reply": result["explanation"], "outcome": outcome}
             if outcome != "slip":
                 return {"case": None, "reply": result["explanation"], "outcome": outcome}
@@ -308,6 +312,7 @@ class Engine:
                     self._audit(s, case, "system", "action_delayed",
                                 "The payment app didn’t respond; retrying automatically", error=str(e)[:300])
                 if case and give_up:
+                    case.needs_attention = True
                     self._audit(s, case, "system", "action_failed", "Action failed; sent to the support team")
                     self._case_webhook(s, case, "case.needs_attention")
             return False
@@ -375,6 +380,7 @@ class Engine:
 
     def _close(self, s: Session, case: Case, state: str, reason: str) -> None:
         case.state, case.closed_reason, case.closed_at = state, reason, utcnow()
+        case.needs_attention = False
         s.execute(update(Timer).where(Timer.case_id == case.id, Timer.status == "pending").values(status="cancelled"))
         s.execute(update(Proposal).where(Proposal.case_id == case.id, Proposal.status == "pending")
                   .values(status="withdrawn"))

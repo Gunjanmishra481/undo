@@ -158,3 +158,107 @@ export const dateIST = (iso: string) =>
 
 export const rupees = (paise: number) =>
   '₹' + (paise / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 })
+
+// ---------------- ops console (partner support staff) ----------------
+
+export type OpsSummary = {
+  open: number
+  by_state: Record<string, number>
+  needs_attention: number
+  fraud_open: number
+  failed_webhooks: number
+  recovered: string
+  recovery_rate: number | null
+  oldest_open_hours: number | null
+}
+export type OpsCaseRow = {
+  id: string
+  state: CaseState
+  user_id: string
+  amount: string
+  wrong_handle: string
+  created_at: string
+  age_hours: number
+  needs_attention: boolean
+  reminders: number
+}
+export type OpsTimer = { id: string; kind: string; status: string; due_at: string; attempts: number; last_error: string | null }
+export type OpsHook = { id: string; type: string; status: string; attempts: number; last_error: string | null; created_at: string; case_id?: string; delivered_at?: string | null }
+export type OpsCase = Case & { user_id: string; needs_attention: boolean; timers: OpsTimer[]; webhooks: OpsHook[] }
+export type FraudReport = { id: string; user_id: string; message: string; status: string; assigned_to: string | null; resolution: string | null; created_at: string; age_minutes: number }
+
+const OPS_KEY = 'undo.ops'
+let opsToken: string | null = null
+
+export function initOpsToken(): string | null {
+  const url = new URL(window.location.href)
+  const t = url.searchParams.get('token')
+  if (t) {
+    url.searchParams.delete('token')
+    window.history.replaceState(null, '', url.toString())
+    setOpsToken(t)
+    return t
+  }
+  try {
+    opsToken = sessionStorage.getItem(OPS_KEY)
+  } catch {
+    opsToken = null
+  }
+  return opsToken
+}
+
+export function setOpsToken(t: string | null) {
+  opsToken = t
+  try {
+    if (t) sessionStorage.setItem(OPS_KEY, t)
+    else sessionStorage.removeItem(OPS_KEY)
+  } catch {
+    /* ignore */
+  }
+}
+
+async function ops<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(opsToken ? { Authorization: `Bearer ${opsToken}` } : {}) },
+  })
+  if (!res.ok) {
+    let msg = `Something went wrong (${res.status})`
+    try {
+      const d = (await res.json()).detail
+      if (typeof d === 'string') msg = d
+    } catch {
+      /* not JSON */
+    }
+    throw new ApiError(res.status, msg)
+  }
+  return res.json() as Promise<T>
+}
+
+export const opsApi = {
+  me: () => ops<{ staff: string; role: 'agent' | 'admin'; partner: string }>('/v1/ops/me'),
+  summary: () => ops<OpsSummary>('/v1/ops/summary'),
+  cases: (params: { state?: string; q?: string; attention?: boolean }) => {
+    const sp = new URLSearchParams()
+    if (params.state) sp.set('state', params.state)
+    if (params.q) sp.set('q', params.q)
+    if (params.attention) sp.set('attention', 'true')
+    return ops<{ total: number; cases: OpsCaseRow[] }>(`/v1/ops/cases?${sp}`)
+  },
+  case: (id: string) => ops<OpsCase>(`/v1/ops/cases/${id}`),
+  note: (id: string, text: string) => ops<OpsCase>(`/v1/ops/cases/${id}/notes`, { method: 'POST', body: JSON.stringify({ text }) }),
+  retry: (id: string) => ops<OpsCase>(`/v1/ops/cases/${id}/retry`, { method: 'POST' }),
+  close: (id: string, outcome: string, note: string) =>
+    ops<OpsCase>(`/v1/ops/cases/${id}/close`, { method: 'POST', body: JSON.stringify({ outcome, note }) }),
+  fraud: (status?: string) => ops<FraudReport[]>(`/v1/ops/fraud-reports${status ? `?status=${status}` : ''}`),
+  updateFraud: (id: string, status: string, resolution?: string) =>
+    ops<FraudReport>(`/v1/ops/fraud-reports/${id}`, { method: 'POST', body: JSON.stringify({ status, resolution }) }),
+  webhooks: (status?: string) => ops<OpsHook[]>(`/v1/ops/webhooks${status ? `?status=${status}` : ''}`),
+  redeliver: (id: string) => ops<{ id: string; delivered: boolean }>(`/v1/ops/webhooks/${id}/redeliver`, { method: 'POST' }),
+  sandboxSession: (role: 'agent' | 'admin') =>
+    fetch('/sandbox/ops-session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role, staff: role === 'admin' ? 'asha@support' : 'ravi@support' }),
+    }).then((r) => r.json() as Promise<{ token: string }>),
+}

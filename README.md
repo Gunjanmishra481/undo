@@ -24,6 +24,7 @@ UNDO_SANDBOX=1 UNDO_FOLLOWUP_SECONDS=60 python -m uvicorn undo.app:app --port 80
 ```
 
 - **http://localhost:8000/demo** is the presenter view: the user's phone, the recipient's phone, push notifications and the audit log, side by side.
+- **http://localhost:8000/ops** is the ops console for the partner's support staff: case queue, needs-attention list, notes, retries, closing cases, fraud reports and webhook redelivery. On a sandbox server you can sign in as an admin or an agent.
 - **http://localhost:8000/** is the user's screen on its own. On a sandbox server you can open it as Priya. On a phone on the same Wi-Fi, use `http://<laptop-ip>:8000/`. It's installable as an app.
 
 The demo data is a ₹5,000 rent payment to `98xxxx4512`, whose last two digits are swapped from the landlord's `98xxxx4521`.
@@ -47,7 +48,8 @@ partner app ──(signed user token)──▶ Undo web app ──▶ Undo API �
 | Partner contract, HTTP adapter, sandbox payment app | `backend/undo/partners/` |
 | Durable timers and the signed webhook outbox | `backend/undo/runtime.py`, `backend/undo/worker.py` |
 | Database tables and migrations | `backend/undo/models.py`, `backend/migrations/` |
-| API (users, partner servers, sandbox) | `backend/undo/app.py` |
+| Ops console backend: queue, notes, retries, closing, fraud, webhooks | `backend/undo/ops.py` |
+| API (users, partner servers, staff, sandbox) | `backend/undo/app.py` |
 | Web app (React + TypeScript, PWA) | `frontend/src/` |
 
 ## Guarantees, enforced in code
@@ -58,7 +60,8 @@ partner app ──(signed user token)──▶ Undo web app ──▶ Undo API �
 - **Survives restarts and outages.** Timers and webhooks live in the database. Failed actions retry with backoff, then escalate to the partner's support team (`case.needs_attention`).
 - **Append-only audit log.** Database triggers on Postgres and SQLite refuse edits and deletes.
 - **Tenancy.** Partners only see their own cases. Users only see their own.
-- **Fraud goes to a human.** "I was scammed" or "shared my OTP" opens no case. The user gets 1930 and cybercrime.gov.in, and the partner gets a `user.fraud_reported` webhook.
+- **Fraud goes to a human.** "I was scammed" or "shared my OTP" opens no case. The user gets 1930 and cybercrime.gov.in; the partner gets a `user.fraud_reported` webhook and a fraud report in the ops console.
+- **Staff can't move money.** Support staff can add notes, retry and close cases, but only the user can approve an action.
 
 ## Configuration
 
@@ -90,7 +93,7 @@ This prints the partner's ID and secrets once. The partner then implements `docs
 cd backend && python -m pytest -q
 ```
 
-45 tests: units, every case flow, tenancy, tokens, signatures, idempotency, partner outages and retries, stuck-timer recovery, signed webhooks, and the HTTP partner contract end to end. They run on SQLite, and on Postgres too if one is reachable at `UNDO_TEST_PG`.
+61 tests: units, every case flow, the ops console (staff roles, retries, closing, fraud reports, webhook redelivery), tenancy, tokens, signatures, idempotency, partner outages and retries, stuck-timer recovery, signed webhooks, and the HTTP partner contract end to end. They run on SQLite, and on Postgres too if one is reachable at `UNDO_TEST_PG`.
 
 ## Container
 
@@ -98,6 +101,5 @@ cd backend && python -m pytest -q
 
 ## What's next
 
-- Ops console for partner support staff: case queue, the needs-attention list, fraud handoffs.
 - AWS production stack: RDS Postgres, ECS for the API and the worker, Secrets Manager, alarms, the Mumbai region.
 - Data retention: purge closed cases after the partner's retention period.

@@ -92,3 +92,31 @@ def verify_user_token(token: str, secret: str, partner_id: str, max_ttl: int) ->
     if claims["exp"] - claims["iat"] > max_ttl:
         raise TokenError("Token lifetime too long")
     return str(claims["sub"])
+
+
+STAFF_ROLES = ("agent", "admin")
+
+
+def issue_staff_token(partner_id: str, secret: str, staff_id: str, role: str = "agent", ttl: int = 3600) -> str:
+    """What a partner's SSO does to open the ops console for a support agent (sample implementation)."""
+    now = int(time.time())
+    return jwt.encode(
+        {"iss": partner_id, "sub": staff_id, "aud": "undo-ops", "role": role, "iat": now, "exp": now + ttl},
+        secret,
+        algorithm="HS256",
+    )
+
+
+def verify_staff_token(token: str, secret: str, partner_id: str, max_ttl: int) -> tuple[str, str]:
+    try:
+        claims = jwt.decode(
+            token, secret, algorithms=["HS256"], audience="undo-ops", issuer=partner_id,
+            options={"require": ["exp", "iat", "sub", "iss", "aud", "role"]},
+        )
+    except jwt.PyJWTError as e:
+        raise TokenError(str(e)) from e
+    if claims["exp"] - claims["iat"] > max_ttl:
+        raise TokenError("Token lifetime too long")
+    if claims["role"] not in STAFF_ROLES:
+        raise TokenError("Unknown role")
+    return str(claims["sub"]), str(claims["role"])
