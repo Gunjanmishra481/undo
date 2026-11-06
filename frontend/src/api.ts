@@ -3,7 +3,7 @@
 
 export type Proposal = {
   id: string
-  kind: 'recover' | 'escalate'
+  kind: 'recover' | 'escalate' | 'documents'
   title: string
   body: string
   status: 'pending' | 'approved' | 'executed' | 'rejected' | 'withdrawn'
@@ -25,6 +25,8 @@ export type CaseState =
   | 'return_requested'
   | 'awaiting_escalation_approval'
   | 'escalated'
+  | 'awaiting_next_steps_approval'
+  | 'documents_ready'
   | 'resolved'
   | 'cancelled'
 
@@ -53,7 +55,17 @@ export type Case = {
   next_followup_at: string | null
   closed_reason: string | null
   proposals: Proposal[]
+  documents: CaseDocument[]
   events: AuditEvent[]
+}
+
+export type CaseDocument = {
+  id: string
+  kind: 'ombudsman_complaint' | 'legal_notice'
+  title: string
+  filename: string
+  body: string
+  created_at: string
 }
 
 export type CaseSummary = { id: string; state: CaseState; amount: string; created_at: string; wrong_handle: string }
@@ -133,6 +145,13 @@ export const api = {
   getCase: (id: string) => call<Case>(`/v1/me/cases/${id}`),
   approve: (id: string) => call<Case>(`/v1/me/proposals/${id}/approve`, post),
   reject: (id: string) => call<Case>(`/v1/me/proposals/${id}/reject`, post),
+  documentBlob: async (caseId: string, docId: string) => {
+    const res = await fetch(`/v1/me/cases/${caseId}/documents/${docId}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
+    if (!res.ok) throw new ApiError(res.status, `Couldn’t download the document (${res.status})`)
+    return res.blob()
+  },
   // sandbox only
   sandboxSession: (user = 'priya', reset = true) =>
     call<{ token: string; user: string; partner: string }>(
@@ -144,11 +163,16 @@ export const api = {
   recipientAct: (requestId: string, action: 'pay' | 'decline') =>
     call<CollectView>(`/sandbox/recipient/${requestId}/${action}`, post, false),
   fireFollowup: (caseId: string) => call<Case>(`/sandbox/cases/${caseId}/fire-followup`, post, false),
+  escalationAnswer: (ref: string, outcome: 'refused' | 'reversed') =>
+    call<unknown>(`/sandbox/escalations/${ref}/${outcome}`, post, false),
   notifications: (user: string) => call<Notification[]>(`/sandbox/notifications/${user}`, undefined, false),
 }
 
+// The phone preview simulates the API in the page, where file downloads are blocked.
+export const isPreview = () => (globalThis as { undoPreview?: boolean }).undoPreview === true
+
 export const isOpen = (s: CaseState) =>
-  s === 'awaiting_approval' || s === 'return_requested' || s === 'awaiting_escalation_approval' || s === 'escalated'
+  s !== 'resolved' && s !== 'cancelled'
 
 export const timeIST = (iso: string) =>
   new Date(iso).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' })

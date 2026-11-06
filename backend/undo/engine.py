@@ -6,7 +6,12 @@ down, the worker retries it later. Partner calls carry idempotency keys, so a re
 never sends money requests or disputes twice.
 
 States: awaiting_approval -> return_requested -> awaiting_escalation_approval -> escalated
+        -> awaiting_next_steps_approval -> documents_ready
         any open state -> resolved | cancelled
+
+After escalating, Undo waits for the recipient's bank. If it refuses, or nothing happens within
+UNDO_ESCALATION_WAIT_SECONDS, Undo offers to prepare an RBI Ombudsman complaint and a legal
+notice. The money can still come back at any point until the case closes.
 """
 from __future__ import annotations
 
@@ -18,17 +23,20 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
+from . import documents
 from .agent import build_agent
 from .config import Settings
 from .llm import OfflineLLM, fill
-from .models import AuditEvent, Case, FraudReport, InboundEvent, Partner, Proposal, Timer, User, WebhookDelivery, utcnow
+from .models import AuditEvent, Case, CaseDocument, FraudReport, InboundEvent, Partner, Proposal, Timer, User, WebhookDelivery, utcnow
 from .money import mask_handle, rupees
 from .partners.base import PartnerAdapter
 from .security import new_case_id, new_id
 
 log = logging.getLogger("undo.engine")
 
-OPEN = ("awaiting_approval", "return_requested", "awaiting_escalation_approval", "escalated")
+FOLLOWUPS = ("followup", "escalation_followup")
+OPEN = ("awaiting_approval", "return_requested", "awaiting_escalation_approval", "escalated",
+        "awaiting_next_steps_approval", "documents_ready")
 MAX_TIMER_ATTEMPTS = 8
 
 
@@ -115,8 +123,10 @@ class Engine:
     def view(self, s: Session, case: Case) -> dict:
         events = s.execute(select(AuditEvent).where(AuditEvent.case_id == case.id).order_by(AuditEvent.id)).scalars()
         next_followup = s.execute(
-            select(Timer.due_at).where(Timer.case_id == case.id, Timer.kind == "followup", Timer.status == "pending")
+            select(Timer.due_at).where(Timer.case_id == case.id, Timer.kind.in_(FOLLOWUPS), Timer.status == "pending")
         ).scalar_one_or_none()
+        docs = s.execute(select(CaseDocument).where(CaseDocument.case_id == case.id)
+                         .order_by(CaseDocument.created_at, CaseDocument.kind.desc())).scalars()
         return {
             "id": case.id,
             "state": case.state,
@@ -147,6 +157,11 @@ class Engine:
                  "created_at": p.created_at.isoformat(),
                  "decided_at": p.decided_at.isoformat() if p.decided_at else None}
                 for p in case.proposals
+            ],
+            "documents": [
+                {"id": d.id, "kind": d.kind, "title": d.title, "filename": d.filename, "body": d.body,
+                 "created_at": d.created_at.isoformat()}
+                for d in docs
             ],
             "events": [
                 {"seq": e.id, "ts": e.ts.isoformat(), "actor": e.actor, "kind": e.kind,
@@ -268,6 +283,9 @@ class Engine:
                 self._audit(s, case, "user", "rejected", f"Declined: {prop.title}", proposal_id=prop.id)
                 if prop.kind == "recover":
                     self._close(s, case, "cancelled", "user_declined")
+                elif prop.kind == "documents":
+                    case.state = "escalated"
+                    self._case_webhook(s, case, "case.updated")
                 else:
                     case.state = "return_requested"
                     self._case_webhook(s, case, "case.updated")
@@ -297,6 +315,8 @@ class Engine:
                         self._execute(s, partner, case, kind.split(":", 1)[1])
                     elif kind == "followup":
                         self._followup(s, partner, case)
+                    elif kind == "escalation_followup" and case.state == "escalated":
+                        self._offer_next_steps(s, partner, case, why="no reply from the recipient’s bank")
                 s.execute(update(Timer).where(Timer.id == timer_id).values(status="fired"))
             return True
         except Exception as e:  # noqa: BLE001 - any failure is retried with backoff
@@ -344,6 +364,10 @@ class Engine:
             case.escalation_ref, case.state = ref, "escalated"
             self._audit(s, case, "system", "escalation_sent", f"Escalation sent to the recipient’s bank: {ref}",
                         escalation_ref=ref)
+            self._timer(s, case, "escalation_followup",
+                        utcnow() + timedelta(seconds=self.settings.escalation_wait_seconds))
+        elif kind == "documents":
+            self._prepare_documents(s, partner, case)
         prop.status = "executed"
         self._case_webhook(s, case, "case.updated")
 
@@ -375,6 +399,52 @@ class Engine:
             key=f"{case.id}:notify:escalation",
         )
         self._case_webhook(s, case, "case.action_required")
+
+    def _offer_next_steps(self, s: Session, partner: Partner, case: Case, why: str) -> None:
+        if s.execute(select(Proposal.id).where(Proposal.case_id == case.id, Proposal.kind == "documents")).first():
+            return
+        s.execute(update(Timer).where(Timer.case_id == case.id, Timer.kind == "escalation_followup",
+                                      Timer.status == "pending").values(status="cancelled"))
+        self._propose(s, case, "documents", "Prepare an Ombudsman complaint and a legal notice", (
+            "Draft a complaint to the RBI Ombudsman about your bank’s handling of the dispute, and a legal "
+            "notice asking the recipient to repay under Section 72 of the Indian Contract Act. Both are "
+            "filled in from this case; you review them and decide whether to send them. Nothing is sent "
+            "for you."))
+        case.state = "awaiting_next_steps_approval"
+        user = s.get(User, case.user_id).external_id
+        self._adapter(partner).notify_user(
+            user, case.id, "Next steps ready to prepare",
+            f"{rupees(case.amount_paise)} is still with the recipient ({why}). We can draft an Ombudsman "
+            "complaint and a legal notice for you.",
+            key=f"{case.id}:notify:next_steps",
+        )
+        self._case_webhook(s, case, "case.action_required")
+
+    def _prepare_documents(self, s: Session, partner: Partner, case: Case) -> None:
+        events = list(s.execute(select(AuditEvent).where(AuditEvent.case_id == case.id)
+                                .order_by(AuditEvent.id)).scalars())
+        for d in documents.prepare(case, events, utcnow()):
+            s.add(CaseDocument(id=new_id("doc"), case_id=case.id, kind=d.kind, title=d.title,
+                               filename=d.filename, body=d.body))
+        case.state = "documents_ready"
+        self._audit(s, case, "system", "documents_prepared",
+                    "Drafted an RBI Ombudsman complaint and a legal notice for you to review")
+        user = s.get(User, case.user_id).external_id
+        self._adapter(partner).notify_user(user, case.id, "Your drafts are ready",
+                                           "Review, fill in your details and send them when you’re ready.",
+                                           key=f"{case.id}:notify:documents")
+        self._case_webhook(s, case, "case.documents_ready")
+
+    def document(self, partner: Partner, external_user: str, case_id: str, doc_id: str) -> CaseDocument:
+        with self.sessions() as s:
+            case = s.get(Case, case_id)
+            if not case or case.partner_id != partner.id or s.get(User, case.user_id).external_id != external_user:
+                raise NotFound(case_id)
+            doc = s.get(CaseDocument, doc_id)
+            if not doc or doc.case_id != case.id:
+                raise NotFound(doc_id)
+            s.expunge(doc)
+            return doc
 
     # ================= closing =================
 
@@ -412,6 +482,11 @@ class Engine:
                 case = s.execute(
                     select(Case).where(Case.partner_id == partner.id, Case.collect_request_id == rid).with_for_update()
                 ).scalar_one_or_none()
+            elif data.get("escalation_ref"):
+                case = s.execute(
+                    select(Case).where(Case.partner_id == partner.id, Case.escalation_ref == data["escalation_ref"])
+                    .with_for_update()
+                ).scalar_one_or_none()
             elif data.get("dispute_ref"):
                 case = s.execute(
                     select(Case).where(Case.partner_id == partner.id, Case.dispute_ref == data["dispute_ref"])
@@ -435,6 +510,24 @@ class Engine:
                 self._audit(s, case, "partner", "dispute_updated", f"Dispute update: {status}", status=status)
                 if status == "resolved_credited":
                     self._resolve(s, partner, case, actor="partner")
+                elif status == "rejected":
+                    self._audit(s, case, "partner", "dispute_rejected", "Your bank closed the UPI dispute without a refund",
+                                status=status)
+                    if case.state == "escalated":
+                        self._offer_next_steps(s, partner, case, why="the dispute was closed without a refund")
+            elif event_type == "escalation.updated":
+                status = str(data.get("status", ""))
+                if status == "reversed":
+                    self._resolve(s, partner, case, actor="partner")
+                elif status == "refused":
+                    self._audit(s, case, "partner", "escalation_refused",
+                                "The recipient’s bank couldn’t recover the money", status=status,
+                                reason=str(data.get("reason", ""))[:300])
+                    if case.state == "escalated":
+                        self._offer_next_steps(s, partner, case, why="the recipient’s bank couldn’t recover it")
+                else:
+                    self._audit(s, case, "partner", "escalation_updated", f"Escalation update: {status}",
+                                status=status)
             else:
                 return "ignored"
             return "applied"

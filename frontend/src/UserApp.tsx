@@ -3,8 +3,10 @@ import {
   api,
   ApiError,
   isOpen,
+  isPreview,
   timeIST,
   type Case,
+  type CaseDocument,
   type CaseSummary,
   type OpenResult,
   type Payment,
@@ -49,6 +51,68 @@ const STATUS_LABEL: Record<Proposal['status'], string> = {
   withdrawn: 'No longer needed',
 }
 
+const LABELS: Record<Proposal['kind'], [string, string]> = {
+  recover: ['Yes, go ahead', 'Not this one'],
+  escalate: ['Approve and send', 'Not now'],
+  documents: ['Prepare them', 'Not now'],
+}
+
+function DocumentCard({ caseId, d }: { caseId: string; d: CaseDocument }) {
+  const [open, setOpen] = useState(false)
+  const [note, setNote] = useState('')
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(d.body)
+      setNote('Copied')
+    } catch {
+      setOpen(true)
+      setNote('Select the text below to copy it')
+    }
+  }
+  const download = async () => {
+    try {
+      const url = URL.createObjectURL(await api.documentBlob(caseId, d.id))
+      const a = Object.assign(document.createElement('a'), { href: url, download: d.filename })
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (e) {
+      setNote(e instanceof Error ? e.message : 'Download failed')
+    }
+  }
+  const hint =
+    d.kind === 'ombudsman_complaint'
+      ? 'File it yourself at cms.rbi.org.in. Not through a lawyer.'
+      : 'Have a lawyer review it, then send it by registered post.'
+  return (
+    <div className="doc">
+      <div className="doc-head">
+        <span className="doc-icon" aria-hidden>
+          {d.kind === 'ombudsman_complaint' ? '⚖' : '✎'}
+        </span>
+        <div>
+          <div className="proposal-title">{d.title}</div>
+          <div className="muted doc-hint">{hint}</div>
+        </div>
+      </div>
+      {open && <pre className="draft doc-body">{d.body}</pre>}
+      <div className="actions">
+        <button className="btn btn-quiet" onClick={() => setOpen(!open)}>
+          {open ? 'Hide' : 'Read'}
+        </button>
+        <button className="btn btn-quiet" onClick={copy}>
+          Copy
+        </button>
+        {!isPreview() && (
+          <button className="btn btn-quiet" onClick={download}>
+            Download
+          </button>
+        )}
+        {note && <span className="muted doc-note">{note}</span>}
+      </div>
+    </div>
+  )
+}
+
 function ProposalCard({ p, busy, onDecide }: { p: Proposal; busy: boolean; onDecide: (ok: boolean) => void }) {
   return (
     <div className={`proposal ${p.status}`}>
@@ -60,10 +124,10 @@ function ProposalCard({ p, busy, onDecide }: { p: Proposal; busy: boolean; onDec
       {p.status === 'pending' && (
         <div className="actions">
           <button className="btn btn-go" disabled={busy} onClick={() => onDecide(true)}>
-            {p.kind === 'escalate' ? 'Approve and send' : 'Yes, go ahead'}
+            {LABELS[p.kind][0]}
           </button>
           <button className="btn btn-quiet" disabled={busy} onClick={() => onDecide(false)}>
-            {p.kind === 'escalate' ? 'Not now' : 'Not this one'}
+            {LABELS[p.kind][1]}
           </button>
         </div>
       )}
@@ -81,11 +145,17 @@ const EVENT_ICON: Record<string, string> = {
   action_delayed: '…',
   action_failed: '!',
   dispute_updated: '§',
+  dispute_rejected: '✕',
+  escalation_refused: '✕',
+  escalation_updated: '✉',
+  documents_prepared: '⚖',
 }
 
 const STATE_LINE: Partial<Record<Case['state'], string>> = {
   return_requested: 'Waiting for the recipient to return it. I’ll remind them if needed.',
   escalated: 'Escalated to the recipient’s bank. I’ll tell you as soon as anything changes.',
+  documents_ready:
+    'Fill in the [bracketed] details, then send them when you’re ready. Undo doesn’t send them for you. If the money comes back, I’ll close the case.',
 }
 
 export default function UserApp({
@@ -185,11 +255,14 @@ export default function UserApp({
     }
   }
 
-  const recover = c?.proposals.find((p) => p.kind === 'recover')
-  const escalate = c?.proposals.find((p) => p.kind === 'escalate')
   const sysEvents = (c?.events ?? []).filter((e) => e.kind in EVENT_ICON)
-  const beforeEscalation = sysEvents.filter((e) => e.kind !== 'escalation_sent')
-  const afterEscalation = sysEvents.filter((e) => e.kind === 'escalation_sent')
+  // Proposals and events in the order they happened: a proposal sits where it was made.
+  const proposedAt = (p: Proposal) =>
+    c?.events.find((e) => e.kind === 'proposed' && e.detail.proposal_id === p.id)?.seq ?? 0
+  const timeline = [
+    ...(c?.proposals ?? []).map((p) => ({ seq: proposedAt(p), p, e: undefined })),
+    ...sysEvents.map((e) => ({ seq: e.seq, p: undefined, e })),
+  ].sort((a, b) => a.seq - b.seq)
   const returned = c?.state === 'resolved'
 
   const EventRow = ({ e }: { e: (typeof sysEvents)[number] }) => (
@@ -272,13 +345,15 @@ export default function UserApp({
               {c.explanation}
               <HandleDiff c={c} />
             </div>
-            {recover && <ProposalCard p={recover} busy={busy} onDecide={(ok) => decide(recover, ok)} />}
-            {beforeEscalation.map((e) => (
-              <EventRow key={e.seq} e={e} />
-            ))}
-            {escalate && <ProposalCard p={escalate} busy={busy} onDecide={(ok) => decide(escalate, ok)} />}
-            {afterEscalation.map((e) => (
-              <EventRow key={e.seq} e={e} />
+            {timeline.map(({ p, e }) =>
+              p ? (
+                <ProposalCard key={p.id} p={p} busy={busy} onDecide={(ok) => decide(p, ok)} />
+              ) : (
+                <EventRow key={e!.seq} e={e!} />
+              ),
+            )}
+            {c.documents?.map((d) => (
+              <DocumentCard key={d.id} caseId={c.id} d={d} />
             ))}
             {STATE_LINE[c.state] && <div className="status-line">{STATE_LINE[c.state]}</div>}
             {returned && (

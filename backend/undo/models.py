@@ -129,7 +129,7 @@ class Proposal(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     case_id: Mapped[str] = mapped_column(ForeignKey("cases.id"), index=True)
-    kind: Mapped[str] = mapped_column(String(16))  # recover | escalate
+    kind: Mapped[str] = mapped_column(String(16))  # recover | escalate | documents
     title: Mapped[str] = mapped_column(String(200))
     body: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(16))  # pending | approved | executed | rejected | withdrawn
@@ -160,12 +160,26 @@ class Timer(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     case_id: Mapped[str] = mapped_column(ForeignKey("cases.id"), index=True)
-    kind: Mapped[str] = mapped_column(String(32))  # followup
+    kind: Mapped[str] = mapped_column(String(32))  # execute:<kind> | followup | escalation_followup
     due_at: Mapped[datetime] = mapped_column(TZDateTime())
     status: Mapped[str] = mapped_column(String(16), default="pending")  # pending | running | fired | cancelled | failed
     claimed_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow)
+
+
+class CaseDocument(Base):
+    """A draft the user can download: an Ombudsman complaint or a legal notice."""
+
+    __tablename__ = "case_documents"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    case_id: Mapped[str] = mapped_column(ForeignKey("cases.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(32))  # ombudsman_complaint | legal_notice
+    title: Mapped[str] = mapped_column(String(200))
+    filename: Mapped[str] = mapped_column(String(120))
+    body: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow)
 
 

@@ -185,3 +185,13 @@ button, input { font: inherit; }
   .panel section { padding: 16px; }
   .log-row { grid-template-columns: 64px 74px 1fr; font-size: 13px; }
 }
+
+.doc { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 14px 16px; }
+.doc-head { display: flex; gap: 12px; align-items: flex-start; }
+.doc-icon { width: 34px; height: 34px; border-radius: 10px; background: var(--card-2); color: var(--amber); display: grid; place-items: center; flex: none; font-size: 17px; }
+.doc-hint { font-size: 13px; margin-top: 2px; line-height: 1.4; }
+.doc-body { max-height: 320px; overflow: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.doc-note { font-size: 13px; align-self: center; }
+.ops-doc { margin: 6px 0; }
+.ops-doc summary { cursor: pointer; padding: 4px 0; }
+.ops-doc .draft { max-height: 300px; overflow: auto; font-size: 12px; }

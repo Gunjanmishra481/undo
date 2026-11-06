@@ -3,7 +3,7 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './styles.css'
 import Demo from './Demo'
-import { FOLLOWUP_SECONDS, installPreviewServer } from './mock/server'
+import { BANK_WAIT_SECONDS, FOLLOWUP_SECONDS, installPreviewServer } from './mock/server'
 
 installPreviewServer()
 
@@ -12,7 +12,8 @@ function Preview() {
     <>
       <div className="preview-banner">
         <b>Undo preview</b> · everything runs in this page, with a simulated payment app. Tap the suggestion to start. The
-        follow-up fires after {FOLLOWUP_SECONDS} seconds; the recipient’s phone appears below once the request is sent.
+        follow-up fires after {FOLLOWUP_SECONDS} seconds, and the bank follow-up {BANK_WAIT_SECONDS} seconds after you escalate. The
+        recipient’s phone and bank appear below as the case moves.
       </div>
       <Demo />
     </>

@@ -3,21 +3,27 @@
 // The rules mirror the Python backend: code finds the slip, nothing runs without approval,
 // and every step lands in the audit log.
 
+import { prepare } from './documents'
+
 type Payee = { handle: string; name: string; label: string }
 type Payment = { txn_id: string; paid_at: Date; amount_paise: number; payee_handle: string; payee_name: string; note: string }
 type Event = { seq: number; ts: string; actor: string; kind: string; summary: string; detail: Record<string, unknown> }
-type Proposal = { id: string; kind: 'recover' | 'escalate'; title: string; body: string; status: string; created_at: string; decided_at: string | null }
+type Kind = 'recover' | 'escalate' | 'documents'
+type Doc = ReturnType<typeof prepare>[number] & { id: string; created_at: string }
+type Proposal = { id: string; kind: Kind; title: string; body: string; status: string; created_at: string; decided_at: string | null }
 type CaseRec = {
   id: string; state: string; created_at: string; updated_at: string; user_message: string; explanation: string
   pay: Payment; payee: Payee; slip_kind: 'swap' | 'one_char'; positions: number[]
   collect_request_id: string | null; dispute_ref: string | null; escalation_ref: string | null
   reminders: number; followup_due: number | null; closed_reason: string | null
-  proposals: Proposal[]; events: Event[]
+  proposals: Proposal[]; events: Event[]; documents: Doc[]
 }
 type Collect = { id: string; case_id: string; amount_paise: number; note: string; status: string; reminders: number }
 
 export const FOLLOWUP_SECONDS = 45
-const OPEN = ['awaiting_approval', 'return_requested', 'awaiting_escalation_approval', 'escalated']
+export const BANK_WAIT_SECONDS = 30
+const OPEN = ['awaiting_approval', 'return_requested', 'awaiting_escalation_approval', 'escalated',
+  'awaiting_next_steps_approval', 'documents_ready']
 const FRAUD = ['scam', 'fraud', 'cheat', 'otp', 'hacked', 'stolen', 'phishing', 'fake call', 'kyc', 'lottery', 'anydesk', 'unauthori']
 const RECOVER = ['wrong', 'mistake', 'galti', 'incorrect', 'sent to', 'money back', 'return', 'typo', 'wrongly']
 
@@ -146,7 +152,7 @@ function audit(c: CaseRec, actor: string, kind: string, summary: string, detail:
   c.events.push({ seq: ++seq, ts: iso(), actor, kind, summary, detail })
   c.updated_at = iso()
 }
-function propose(c: CaseRec, kind: 'recover' | 'escalate', t: string, body: string) {
+function propose(c: CaseRec, kind: Kind, t: string, body: string) {
   const p = { id: 'prp_' + hex(8).toLowerCase(), kind, title: t, body, status: 'pending', created_at: iso(), decided_at: null }
   c.proposals.push(p)
   audit(c, 'agent', 'proposed', t, { proposal_id: p.id })
@@ -166,6 +172,7 @@ function view(c: CaseRec) {
     reminders: c.reminders, next_followup_at: c.followup_due ? new Date(c.followup_due).toISOString() : null,
     closed_reason: c.closed_reason, needs_attention: false,
     proposals: c.proposals.map((p) => ({ ...p })), events: c.events.map((e) => ({ ...e })),
+    documents: c.documents.map((d) => ({ ...d })),
   }
 }
 
@@ -200,6 +207,16 @@ function offerEscalation(c: CaseRec, why: string) {
   notify(c, 'Your OK is needed', `The recipient hasn’t returned ${rupees(c.pay.amount_paise)} (${why}). Approve the escalation to their bank?`)
 }
 
+function offerNextSteps(c: CaseRec, why: string) {
+  c.followup_due = null
+  clearTimeout(timers[c.id])
+  if (c.state !== 'escalated' || c.proposals.some((p) => p.kind === 'documents')) return
+  propose(c, 'documents', 'Prepare an Ombudsman complaint and a legal notice',
+    'Draft a complaint to the RBI Ombudsman about your bank’s handling of the dispute, and a legal notice asking the recipient to repay under Section 72 of the Indian Contract Act. Both are filled in from this case; you review them and decide whether to send them. Nothing is sent for you.')
+  c.state = 'awaiting_next_steps_approval'
+  notify(c, 'Next steps ready to prepare', `${rupees(c.pay.amount_paise)} is still with the recipient (${why}). We can draft an Ombudsman complaint and a legal notice for you.`)
+}
+
 function followup(c: CaseRec) {
   c.followup_due = null
   if (c.state !== 'return_requested') return
@@ -226,10 +243,21 @@ function execute(c: CaseRec, kind: string) {
     audit(c, 'system', 'dispute_filed', `UPI dispute filed: ${c.dispute_ref}`)
     c.followup_due = Date.now() + FOLLOWUP_SECONDS * 1000
     timers[c.id] = window.setTimeout(() => followup(c), FOLLOWUP_SECONDS * 1000)
-  } else {
+  } else if (kind === 'escalate') {
     c.escalation_ref = 'ESC' + hex(8)
     c.state = 'escalated'
     audit(c, 'system', 'escalation_sent', `Escalation sent to the recipient’s bank: ${c.escalation_ref}`)
+    c.followup_due = Date.now() + BANK_WAIT_SECONDS * 1000
+    timers[c.id] = window.setTimeout(() => offerNextSteps(c, 'no reply from the recipient’s bank'), BANK_WAIT_SECONDS * 1000)
+  } else if (kind === 'documents') {
+    const facts = {
+      id: c.id, txn_id: c.pay.txn_id, amount: rupees(c.pay.amount_paise), paid_at: c.pay.paid_at, handle: c.pay.payee_handle,
+      name: title(c.pay.payee_name), intended: title(c.payee.name), dispute_ref: c.dispute_ref, escalation_ref: c.escalation_ref,
+    }
+    c.documents = prepare(facts, c.events, new Date()).map((d) => ({ ...d, id: 'doc_' + hex(8).toLowerCase(), created_at: iso() }))
+    c.state = 'documents_ready'
+    audit(c, 'system', 'documents_prepared', 'Drafted an RBI Ombudsman complaint and a legal notice for you to review')
+    notify(c, 'Your drafts are ready', 'Review, fill in your details and send them when you’re ready.')
   }
   p.status = 'executed'
 }
@@ -285,7 +313,7 @@ function route(method: string, path: string, body: Record<string, unknown>): unk
       id: caseId(), state: 'awaiting_approval', created_at: iso(), updated_at: iso(), user_message: msg,
       explanation: explanation(slip), pay: slip.pay, payee: slip.payee, slip_kind: slip.kind, positions: slip.pos,
       collect_request_id: null, dispute_ref: null, escalation_ref: null, reminders: 0, followup_due: null,
-      closed_reason: null, proposals: [], events: [],
+      closed_reason: null, proposals: [], events: [], documents: [],
     }
     cases.push(c)
     audit(c, 'user', 'case_opened', 'Asked for help', { message: msg })
@@ -304,12 +332,13 @@ function route(method: string, path: string, body: Record<string, unknown>): unk
     p.decided_at = iso()
     if (m[2] === 'approve') {
       p.status = 'approved'
-      audit(c, 'user', 'approved', `Approved: ${p.title}`)
+      audit(c, 'user', 'approved', `Approved: ${p.title}`, { proposal_id: p.id })
       execute(c, p.kind)
     } else {
       p.status = 'rejected'
       audit(c, 'user', 'rejected', `Declined: ${p.title}`)
       if (p.kind === 'recover') close(c, 'cancelled', 'user_declined')
+      else if (p.kind === 'documents') c.state = 'escalated'
       else c.state = 'return_requested'
     }
     return view(c)
@@ -343,8 +372,24 @@ function route(method: string, path: string, body: Record<string, unknown>): unk
     const c = getCase(m[1])
     if (!c.followup_due) throw new HttpError(409, 'No follow-up is waiting for this case')
     clearTimeout(timers[c.id])
-    followup(c)
+    if (c.state === 'escalated') offerNextSteps(c, 'no reply from the recipient’s bank')
+    else followup(c)
     return view(c)
+  }
+  if (method === 'POST' && (m = path.match(/^\/sandbox\/escalations\/(\w+)\/(refused|reversed)$/))) {
+    const c = cases.find((x) => x.escalation_ref === m![1])
+    if (!c) throw new HttpError(404, 'Not found')
+    if (OPEN.includes(c.state)) {
+      if (m[2] === 'reversed') {
+        audit(c, 'partner', 'money_returned', `${rupees(c.pay.amount_paise)} returned by the recipient’s bank. Case closed.`)
+        close(c, 'resolved', 'money_returned')
+        notify(c, 'Money back', `${rupees(c.pay.amount_paise)} has been returned to you.`)
+      } else if (!c.events.some((e) => e.kind === 'escalation_refused')) {
+        audit(c, 'partner', 'escalation_refused', 'The recipient’s bank couldn’t recover the money')
+        offerNextSteps(c, 'the recipient’s bank couldn’t recover it')
+      }
+    }
+    return { escalation_ref: c.escalation_ref }
   }
   if ((m = path.match(/^\/sandbox\/notifications\/(\w+)$/))) return notes
   throw new HttpError(404, 'Not found')
@@ -352,6 +397,7 @@ function route(method: string, path: string, body: Record<string, unknown>): unk
 
 // Route the app's API calls to this simulation instead of the network.
 export function installPreviewServer() {
+  ;(globalThis as { undoPreview?: boolean }).undoPreview = true
   const realFetch = window.fetch.bind(window)
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url, window.location.href)

@@ -312,3 +312,80 @@ def test_http_partner_adapter_end_to_end(client, services, captured):
     from undo.partners.http import HttpPartnerAdapter
     with pytest.raises(PartnerError):
         HttpPartnerAdapter("https://partner.test/api", "wrong-secret", bad).saved_payees("meera")
+
+
+# ---------------- after escalation: Ombudsman complaint and legal notice ----------------
+
+def escalate(client, h):
+    case = open_case(client, h)["case"]
+    case = client.post(f"/v1/me/proposals/{proposal(case, 'recover')['id']}/approve", headers=h).json()
+    case = client.post(f"/sandbox/cases/{case['id']}/fire-followup").json()
+    case = client.post(f"/v1/me/proposals/{proposal(case, 'escalate')['id']}/approve", headers=h).json()
+    assert case["state"] == "escalated" and case["next_followup_at"]
+    return case
+
+
+def test_bank_silence_offers_documents(client, services):
+    h = login(client)
+    case = escalate(client, h)
+    case = client.post(f"/sandbox/cases/{case['id']}/fire-followup").json()
+    assert case["state"] == "awaiting_next_steps_approval" and case["documents"] == []
+    docs = proposal(case, "documents")
+    assert services.bank.notifications["priya"][-1]["title"] == "Next steps ready to prepare"
+
+    case = client.post(f"/v1/me/proposals/{docs['id']}/approve", headers=h).json()
+    assert case["state"] == "documents_ready" and case["next_followup_at"] is None
+    kinds = [d["kind"] for d in case["documents"]]
+    assert kinds == ["ombudsman_complaint", "legal_notice"]
+    complaint, notice = case["documents"]
+    assert "Integrated Ombudsman Scheme, 2026" in complaint["body"]
+    assert case["dispute_ref"] in complaint["body"] and case["escalation_ref"] in complaint["body"]
+    assert "₹5,000" in complaint["body"] and "cms.rbi.org.in" in complaint["body"]
+    assert "advocate" in complaint["body"]
+    assert "Your bank has until" in complaint["body"]  # no reply yet, so the 30-day window applies
+    assert "Section 72" in notice["body"] and "Karthik S" in notice["body"] and "9876544512" in notice["body"]
+    assert "lawyer" in notice["body"]
+    assert "documents_prepared" in [e["kind"] for e in case["events"]]
+    assert "case.documents_ready" in webhooks(services)
+
+    r = client.get(f"/v1/me/cases/{case['id']}/documents/{notice['id']}", headers=h)
+    assert r.status_code == 200 and r.text == notice["body"]
+    assert r.headers["content-type"].startswith("text/plain")
+    assert notice["filename"] in r.headers["content-disposition"]
+    # Other users can't fetch it.
+    other = login(client, "arjun")
+    assert client.get(f"/v1/me/cases/{case['id']}/documents/{notice['id']}", headers=other).status_code == 404
+
+    # The money can still come back.
+    client.post(f"/sandbox/recipient/{case['collect_request_id']}/pay")
+    assert client.get(f"/v1/me/cases/{case['id']}", headers=h).json()["state"] == "resolved"
+
+
+def test_bank_refusal_offers_documents_at_once(client, services):
+    h = login(client)
+    case = escalate(client, h)
+    client.post(f"/sandbox/escalations/{case['escalation_ref']}/refused")
+    case = client.get(f"/v1/me/cases/{case['id']}", headers=h).json()
+    assert case["state"] == "awaiting_next_steps_approval"
+    assert case["next_followup_at"] is None  # the bank follow-up is no longer needed
+    assert "escalation_refused" in [e["kind"] for e in case["events"]]
+    case = client.post(f"/v1/me/proposals/{proposal(case, 'documents')['id']}/approve", headers=h).json()
+    assert "You can file now" in case["documents"][0]["body"]
+    assert "couldn’t recover the money" in case["documents"][0]["body"]
+
+
+def test_bank_reversal_resolves(client):
+    h = login(client)
+    case = escalate(client, h)
+    client.post(f"/sandbox/escalations/{case['escalation_ref']}/reversed")
+    assert client.get(f"/v1/me/cases/{case['id']}", headers=h).json()["state"] == "resolved"
+
+
+def test_declining_documents_keeps_the_case_open(client):
+    h = login(client)
+    case = escalate(client, h)
+    case = client.post(f"/sandbox/cases/{case['id']}/fire-followup").json()
+    case = client.post(f"/v1/me/proposals/{proposal(case, 'documents')['id']}/reject", headers=h).json()
+    assert case["state"] == "escalated" and case["documents"] == []
+    # It isn't offered again.
+    assert client.post(f"/sandbox/cases/{case['id']}/fire-followup").status_code == 409

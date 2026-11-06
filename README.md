@@ -1,6 +1,6 @@
 # Undo
 
-Undo gets back money sent to the wrong UPI number or UPI ID. It runs inside a payment app (the **partner**, such as Paytm or a bank). The user describes the mistake in one sentence. Undo finds the slip in their payments and proposes a plan: a UPI collect request asking the recipient to return the money, a UPI dispute, a reminder, and an escalation to the recipient's bank. **Nothing happens until the user taps approve.**
+Undo gets back money sent to the wrong UPI number or UPI ID. It runs inside a payment app (the **partner**, such as Paytm or a bank). The user describes the mistake in one sentence. Undo finds the slip in their payments and proposes a plan: a UPI collect request asking the recipient to return the money, a UPI dispute, a reminder, and an escalation to the recipient's bank. If that fails too, it drafts an RBI Ombudsman complaint and a legal notice for the user to send. **Nothing happens until the user taps approve.**
 
 - `docs/partner-api.md`: the integration contract for payment apps.
 - Built for the Paytm Build for India AI Hackathon (Track 3: Autonomous AI Teammates); the sandbox payment app powers the live demo.
@@ -71,6 +71,7 @@ partner app ──(signed user token)──▶ Undo web app ──▶ Undo API �
 | `UNDO_SANDBOX` | `0` | `1` enables the simulated payment app and `/sandbox/*` routes. **Never in production.** |
 | `UNDO_LLM` / `UNDO_BEDROCK_MODEL_ID` | `offline` | `bedrock` to use Amazon Bedrock |
 | `UNDO_FOLLOWUP_SECONDS` | `86400` | Wait before the reminder and escalation offer |
+| `UNDO_ESCALATION_WAIT_SECONDS` | `604800` | Wait for the recipient's bank before offering the Ombudsman complaint and legal notice |
 | `UNDO_LOOKBACK_DAYS` | `7` | How far back to look for the wrong payment |
 | `UNDO_INLINE_WORKER` | `1` | Run timers and webhooks inside the API. Set `0` and run `python -m undo.worker` separately when you scale out. |
 | `UNDO_CORS_ORIGINS` | `*` | Lock this to your web app's origin in production |

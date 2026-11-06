@@ -11,6 +11,7 @@ function steps(c: Case | null): Step[] {
   const has = (k: string) => !!c?.events.some((e) => e.kind === k)
   const recover = c?.proposals.find((p) => p.kind === 'recover')
   const escalate = c?.proposals.find((p) => p.kind === 'escalate')
+  const documents = c?.proposals.find((p) => p.kind === 'documents')
   const closed = c?.state === 'resolved'
   return [
     { key: 'matched', label: 'Payment matched by code', done: has('payment_matched') },
@@ -18,6 +19,8 @@ function steps(c: Case | null): Step[] {
     { key: 'requested', label: 'Collect request sent, dispute filed', done: has('return_requested') },
     { key: 'timer', label: 'Durable timer: follow-up', done: has('reminder_sent') || has('request_declined') || closed },
     { key: 'escalate', label: 'Escalation waits for a tap', done: (!!escalate && escalate.status !== 'pending') || closed },
+    { key: 'bank', label: 'Durable timer: recipient’s bank', done: !!documents || closed },
+    { key: 'documents', label: 'Ombudsman complaint and legal notice drafted', done: has('documents_prepared') || closed },
     { key: 'closed', label: 'Money back, dispute withdrawn', done: closed },
   ]
 }
@@ -90,14 +93,14 @@ export default function Demo() {
               <li key={s.key} className={s.done ? 'is-done' : i === current ? 'is-current' : ''}>
                 <span className="dot" />
                 {s.label}
-                {s.key === 'timer' && secs !== null && i === current && <span className="timer"> {fmt(secs)}</span>}
+                {(s.key === 'timer' || s.key === 'bank') && secs !== null && i === current && <span className="timer"> {fmt(secs)}</span>}
               </li>
             ))}
           </ol>
           <div className="controls">
             {c?.next_followup_at && (
               <button className="btn btn-quiet" onClick={() => c && api.fireFollowup(c.id).then(setC)}>
-                Fire follow-up now
+                {c.state === 'escalated' ? 'Fire bank follow-up now' : 'Fire follow-up now'}
               </button>
             )}
             <button className="btn btn-quiet" onClick={() => start(true)}>
@@ -105,6 +108,27 @@ export default function Demo() {
             </button>
           </div>
         </section>
+
+        {c?.state === 'escalated' && c.escalation_ref && (
+          <section>
+            <h3>Recipient’s bank</h3>
+            <p className="muted small">Play the bank answering escalation {c.escalation_ref}.</p>
+            <div className="controls">
+              <button
+                className="btn btn-quiet"
+                onClick={() => api.escalationAnswer(c.escalation_ref!, 'refused').then(() => api.getCase(c.id).then(setC))}
+              >
+                Can’t recover it
+              </button>
+              <button
+                className="btn btn-quiet"
+                onClick={() => api.escalationAnswer(c.escalation_ref!, 'reversed').then(() => api.getCase(c.id).then(setC))}
+              >
+                Reverse the credit
+              </button>
+            </div>
+          </section>
+        )}
 
         {c?.collect_request_id && (
           <section>

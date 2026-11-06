@@ -227,6 +227,20 @@ function CaseDetail({ id, me, onChanged }: { id: string; me: Me; onChanged: () =
         </tbody>
       </table>
 
+      {c.documents?.length > 0 && (
+        <>
+          <h4>Drafts prepared for the user</h4>
+          {c.documents.map((d) => (
+            <details key={d.id} className="ops-doc">
+              <summary>
+                {d.title} <span className="muted">· {timeIST(d.created_at)}</span>
+              </summary>
+              <pre className="draft">{d.body}</pre>
+            </details>
+          ))}
+        </>
+      )}
+
       <h4>Webhooks to your systems</h4>
       <table className="ops-table compact">
         <tbody>

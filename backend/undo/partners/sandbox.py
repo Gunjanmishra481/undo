@@ -167,6 +167,23 @@ class SandboxBank:
 
         self._once(key, act)
 
+    # ----- playing the recipient's bank -----
+
+    def escalation_respond(self, ref: str, outcome: str) -> dict:
+        """outcome: 'refused' (couldn't recover) or 'reversed' (money sent back)."""
+        with self._lock:
+            esc = self.escalations.get(ref)
+            if not esc:
+                raise PartnerError(f"No escalation {ref}")
+            if esc.get("status"):
+                return {"escalation_ref": ref, **esc}
+            esc["status"] = outcome
+        if self.event_sink:
+            self.event_sink("evt_" + secrets.token_hex(8), "escalation.updated",
+                            {"escalation_ref": ref, "status": outcome, "case_id": esc["case_id"],
+                             "reason": "Beneficiary did not consent to the reversal" if outcome == "refused" else ""})
+        return {"escalation_ref": ref, **esc}
+
     # ----- playing the recipient -----
 
     def _get_collect(self, request_id: str) -> CollectRequest:

@@ -25,6 +25,8 @@ class Settings:
 
     # How long to wait for the recipient before the first follow-up (production: about a day).
     followup_seconds: int = field(default_factory=lambda: int(_env("UNDO_FOLLOWUP_SECONDS", "86400")))
+    # How long to wait for the recipient's bank after escalating before offering next steps (about a week).
+    escalation_wait_seconds: int = field(default_factory=lambda: int(_env("UNDO_ESCALATION_WAIT_SECONDS", "604800")))
     # How far back to look for the wrong payment.
     lookback_days: int = field(default_factory=lambda: int(_env("UNDO_LOOKBACK_DAYS", "7")))
 

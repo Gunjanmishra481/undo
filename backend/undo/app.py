@@ -19,7 +19,7 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -27,7 +27,7 @@ from sqlalchemy import select
 from . import security
 from .config import Settings, settings as default_settings
 from .db import create_schema, make_engine, session_factory
-from .engine import Engine, NotAllowed, NotFound
+from .engine import FOLLOWUPS, Engine, NotAllowed, NotFound
 from .llm import make_llm
 from .models import IdempotencyKey, Partner, Timer, utcnow
 from .partners.base import PartnerError
@@ -230,6 +230,12 @@ def create_app(services: Services | None = None) -> FastAPI:
     def my_case(case_id: str, ctx: UserCtx = Depends(user_from_token)):
         return engine.get_case(ctx.partner, case_id, ctx.user)
 
+    @app.get("/v1/me/cases/{case_id}/documents/{doc_id}")
+    def my_document(case_id: str, doc_id: str, ctx: UserCtx = Depends(user_from_token)):
+        doc = engine.document(ctx.partner, ctx.user, case_id, doc_id)
+        return PlainTextResponse(doc.body, headers={
+            "Content-Disposition": f'attachment; filename="{doc.filename}"', "Cache-Control": "no-store"})
+
     @app.post("/v1/me/proposals/{proposal_id}/approve")
     def approve(proposal_id: str, ctx: UserCtx = Depends(user_from_token)):
         return engine.decide(ctx.partner, ctx.user, proposal_id, approve=True)
@@ -361,8 +367,9 @@ def create_app(services: Services | None = None) -> FastAPI:
 
         @app.post("/sandbox/cases/{case_id}/fire-followup")
         def sandbox_fire(case_id: str):
+            """Runs the case's next waiting check now (the recipient follow-up, or the bank follow-up)."""
             with engine.sessions.begin() as s:
-                t = s.execute(select(Timer).where(Timer.case_id == case_id, Timer.kind == "followup",
+                t = s.execute(select(Timer).where(Timer.case_id == case_id, Timer.kind.in_(FOLLOWUPS),
                                                   Timer.status == "pending")).scalar_one_or_none()
                 if not t:
                     raise HTTPException(409, "No follow-up is waiting for this case")
@@ -370,6 +377,13 @@ def create_app(services: Services | None = None) -> FastAPI:
                 tid = t.id
             engine.run_timer(tid)
             return engine.get_case(sandbox_partner(), case_id)
+
+        @app.post("/sandbox/escalations/{ref}/{outcome}")
+        def sandbox_escalation(ref: str, outcome: str):
+            """Plays the recipient's bank answering an escalation."""
+            if outcome not in ("refused", "reversed"):
+                raise HTTPException(404, "Unknown outcome")
+            return bank.escalation_respond(ref, outcome)
 
         @app.get("/sandbox/notifications/{user}")
         def sandbox_notifications(user: str):

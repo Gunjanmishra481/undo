@@ -141,7 +141,10 @@ X-Undo-Timestamp / X-Undo-Signature   (same scheme as above, with adapter_secret
 | `collect_request.paid` | `request_id` | Case resolved; dispute withdrawn; user notified |
 | `collect_request.declined` | `request_id` | Escalation offered to the user at once |
 | `collect_request.expired` | `request_id` | Same as declined |
-| `dispute.updated` | `dispute_ref`, `status` | Logged; `status: "resolved_credited"` resolves the case |
+| `dispute.updated` | `dispute_ref`, `status` | Logged. `"resolved_credited"` resolves the case. `"rejected"` (closed without a refund) offers next steps if the case is escalated |
+| `escalation.updated` | `escalation_ref`, `status`, optional `reason` | `"reversed"` resolves the case. `"refused"` (the recipient's bank couldn't recover it) offers next steps at once. Anything else is logged |
+
+If the recipient's bank sends nothing within `UNDO_ESCALATION_WAIT_SECONDS` (default 7 days), Undo offers next steps anyway.
 
 Each `id` is applied once. Resending the same event returns `{"result": "duplicate"}`, so you can retry safely.
 
@@ -159,13 +162,23 @@ If you set a `webhook_url`, Undo POSTs case changes to it, signed with `webhook_
 | --- | --- |
 | `case.opened` | Undo found the slip and is waiting for the user's approval |
 | `case.updated` | An approved action ran |
-| `case.action_required` | The user's approval is needed again (escalation) |
+| `case.action_required` | The user's approval is needed again (escalation, or preparing next-step documents) |
+| `case.documents_ready` | The user approved, and their drafts are ready in the Undo screen |
 | `case.resolved` | The money came back |
 | `case.cancelled` | The user declined |
 | `case.needs_attention` | An action kept failing after retries; your support team should look |
 | `user.fraud_reported` | The user described fraud, not a typo; route it to your fraud team now |
 
 Return any 2xx to acknowledge. Undo retries failures with backoff, for up to 10 attempts. Use `id` to drop duplicates.
+
+### Next steps after an escalation
+
+When the escalation doesn't bring the money back, Undo offers to prepare two drafts. Once the user approves, they're filled in from the case and its audit trail:
+
+- **A complaint to the RBI Ombudsman** under the Reserve Bank – Integrated Ombudsman Scheme, 2026. It includes the transaction, every step taken with its date and reference, the relief sought and the filing window: the user can file once their bank rejects the complaint or doesn't reply within 30 days, and must file within 90 days of the later of that 30-day mark and the bank's last reply. It notes that complaints filed through an advocate are not accepted, and points to https://cms.rbi.org.in.
+- **A legal notice to the recipient** under Section 72 of the Indian Contract Act, 1872, which requires money paid by mistake to be repaid. It asks for repayment within 15 days and advises having a lawyer review it before sending.
+
+Fields Undo doesn't know (the user's name and address, the recipient's postal address) are left as `[brackets]`. Undo never files or sends either document. The user downloads them from `GET /v1/me/cases/{id}/documents/{doc_id}` (plain text) or copies them in the Undo screen. The case stays open in `documents_ready`, so the money can still come back.
 
 ## 5. Your server calling Undo (optional)
 
@@ -190,7 +203,7 @@ Staff see only your own partner's cases. They can never approve a money action f
 
 ## Guarantees
 
-- **Nothing happens without the user's tap.** Undo calls collect requests, disputes and escalations only after the user approves that step in the Undo screen.
+- **Nothing happens without the user's tap.** Undo calls collect requests, disputes and escalations, and prepares documents, only after the user approves that step in the Undo screen.
 - **No figure comes from a model.** Amounts and handles come from your API; the language model only words the explanation.
 - **Append-only audit log.** Every step is recorded with who did it, and the database refuses edits and deletes.
 - **Data minimisation.** Undo stores one payment and one intended payee per case, plus the audit trail.

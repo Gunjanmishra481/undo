@@ -83,3 +83,16 @@ def test_user_tokens():
 def test_api_keys():
     key, prefix, hashed = security.new_api_key()
     assert security.key_prefix(key) == prefix and security.hash_api_key(key) == hashed
+
+
+def test_ombudsman_window():
+    from datetime import datetime, timezone
+
+    from undo.documents import ombudsman_window
+    filed = datetime(2026, 8, 1, tzinfo=timezone.utc)
+    opens, last = ombudsman_window(filed, None)  # no reply: 30 days, then 90
+    assert opens.date().isoformat() == "2026-08-31" and last.date().isoformat() == "2026-11-29"
+    opens, last = ombudsman_window(filed, datetime(2026, 8, 10, tzinfo=timezone.utc))  # early rejection
+    assert opens.date().isoformat() == "2026-08-10" and last.date().isoformat() == "2026-11-29"
+    opens, last = ombudsman_window(filed, datetime(2026, 9, 20, tzinfo=timezone.utc))  # late reply
+    assert last.date().isoformat() == "2026-12-19"
