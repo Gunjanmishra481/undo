@@ -3,7 +3,7 @@
 Undo gets back money sent to the wrong UPI number or UPI ID. It runs inside a payment app (the **partner**, such as Paytm or a bank). The user describes the mistake in one sentence. Undo finds the slip in their payments and proposes a plan: a UPI collect request asking the recipient to return the money, a UPI dispute, a reminder, and an escalation to the recipient's bank. **Nothing happens until the user taps approve.**
 
 - `docs/partner-api.md`: the integration contract for payment apps.
-- The hackathon demo is git tag `hackathon-demo-v0`.
+- Built for the Paytm Build for India AI Hackathon (Track 3: Autonomous AI Teammates); the sandbox payment app powers the live demo.
 
 ## Run it locally (sandbox)
 
