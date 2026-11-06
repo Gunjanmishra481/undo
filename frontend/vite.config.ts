@@ -6,6 +6,6 @@ export default defineConfig({
   plugins: [react()],
   server: {
     host: true,
-    proxy: { '/api': 'http://localhost:8000' },
+    proxy: { '/api': 'http://localhost:8000', '/v1': 'http://localhost:8000', '/sandbox': 'http://localhost:8000' },
   },
 })

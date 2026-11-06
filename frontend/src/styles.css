@@ -115,3 +115,21 @@ button, input { font: inherit; }
 .actor-agent { color: #c6a7ff; }
 .actor-system { color: var(--amber); }
 .actor-recipient { color: var(--mint); }
+
+/* v1 additions */
+.center { display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; gap: 14px; }
+.lead { font-size: 18px; margin: 0; }
+.head-btn { margin-left: auto; padding: 6px 14px; }
+.bubble.warn { background: #3a2a14; border: 1px solid var(--amber); }
+.status-line { color: var(--soft); font-size: 14px; padding: 4px; }
+.event-bad { color: #ffc4c4; }
+.linklike { background: none; border: 0; color: inherit; width: 100%; cursor: pointer; text-align: left; font: inherit; }
+.linklike:hover { background: var(--card-2); border-radius: 8px; }
+.state-resolved { color: var(--mint); }
+.mini-phone { background: #0f1b3a; border: 1px solid var(--line); border-radius: 20px; overflow: hidden; }
+.mini-phone .thread { padding: 14px; }
+.actor-partner { color: #00baf2; }
+@media (max-width: 520px) {
+  .solo { padding: 0; }
+  .solo .phone { width: 100%; height: 100dvh; max-height: none; border-radius: 0; border: 0; }
+}

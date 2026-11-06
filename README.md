@@ -1,115 +1,88 @@
-# Undo for Paytm
+# Undo
 
-Undo is an AI teammate that gets money back when you send it to the wrong UPI number. You describe the mistake in one sentence. Undo finds the payment, spots the slip (a digit off or two digits swapped, compared with a saved contact), and proposes a plan. It asks the recipient to return the money, files a UPI dispute, sends reminders and drafts the bank escalation. **Nothing is sent until you tap approve.**
+Undo gets back money sent to the wrong UPI number or UPI ID. It runs inside a payment app (the **partner**, such as Paytm or a bank). The user describes the mistake in one sentence. Undo finds the slip in their payments and proposes a plan: a UPI collect request asking the recipient to return the money, a UPI dispute, a reminder, and an escalation to the recipient's bank. **Nothing happens until the user taps approve.**
 
-Built for the Paytm Build for India AI Hackathon, Track 3: Autonomous AI Teammates.
+- `docs/partner-api.md`: the integration contract for payment apps.
+- The hackathon demo is git tag `hackathon-demo-v0`.
 
-## Run it on your laptop (5 minutes)
+## Run it locally (sandbox)
 
-You need Python 3.11+ and Node 20+.
+You need Python 3.11+ and Node 20+. The sandbox includes a simulated payment app, so nothing external is needed.
 
 ```bash
-# 1. Backend
-cd backend
-python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-
-# 2. Web app (build once; the backend serves it)
-cd ../frontend
+# 1. Web app
+cd frontend
 npm install
 npm run build
 
-# 3. Start everything on one port
+# 2. API (serves the web app too)
 cd ../backend
-UNDO_FOLLOWUP_SECONDS=60 UNDO_PUBLIC_URL=http://localhost:8000 uvicorn undo.api:app --port 8000
+python -m venv .venv
+source .venv/bin/activate            # Windows Git Bash: source .venv/Scripts/activate
+pip install -r requirements.txt
+UNDO_SANDBOX=1 UNDO_FOLLOWUP_SECONDS=60 python -m uvicorn undo.app:app --port 8000
 ```
 
-Open **http://localhost:8000**: the phone screen on the left, and on the right, what happens behind the scenes (workflow steps, the follow-up countdown and the audit log).
+- **http://localhost:8000/demo** is the presenter view: the user's phone, the recipient's phone, push notifications and the audit log, side by side.
+- **http://localhost:8000/** is the user's screen on its own. On a sandbox server you can open it as Priya. On a phone on the same Wi-Fi, use `http://<laptop-ip>:8000/`. It's installable as an app.
 
-**Pages:** `/` presenter view · `/phone` the phone screen alone (open it on a real phone on the same Wi-Fi: `http://<laptop-ip>:8000/phone`) · `/r/<token>` the recipient's page (the "Open recipient screen" button opens it).
+The demo data is a ₹5,000 rent payment to `98xxxx4512`, whose last two digits are swapped from the landlord's `98xxxx4521`.
 
-**While developing the UI**, run `npm run dev` in `frontend/` (port 5173, hot reload; `/api` calls go to :8000) with the backend running alongside.
+## How it fits together
 
-## The demo, step by step
+```
+partner app ──(signed user token)──▶ Undo web app ──▶ Undo API ──▶ case engine
+                                                          │            │
+              partner servers ◀──(signed calls)── partner adapter ◀────┘  (only after approval)
+              partner servers ──(signed events)──▶ /v1/events
+              partner servers ◀──(signed webhooks)── worker (timers + webhook outbox)
+```
 
-1. Tap the suggestion **“I sent ₹5,000 to the wrong number”** (or type it).
-2. Undo shows the payment, with the swapped digits highlighted against the landlord's number. Tap **Yes, go ahead**.
-3. Click **Open recipient screen** on the right; that tab is the recipient's phone. Leave it.
-4. Watch the follow-up countdown, or click **Skip to follow-up**. A reminder goes out and an escalation draft appears, waiting for a tap.
-5. On the recipient tab, tap **Return ₹5,000**. The case closes on the phone, and every step shows in the audit log.
+| Part | Where |
+| --- | --- |
+| Slip finder: plain code, never the model | `backend/undo/slip.py` |
+| Agent (LangGraph): understand, find, explain, hand off fraud | `backend/undo/agent.py` |
+| Language model: offline templates or Amazon Bedrock; any digit it writes is rejected | `backend/undo/llm.py` |
+| Case engine: approvals, actions, follow-ups, closing | `backend/undo/engine.py` |
+| Partner contract, HTTP adapter, sandbox payment app | `backend/undo/partners/` |
+| Durable timers and the signed webhook outbox | `backend/undo/runtime.py`, `backend/undo/worker.py` |
+| Database tables and migrations | `backend/undo/models.py`, `backend/migrations/` |
+| API (users, partner servers, sandbox) | `backend/undo/app.py` |
+| Web app (React + TypeScript, PWA) | `frontend/src/` |
 
-**Reset demo** (right panel) wipes the data and re-seeds it, with the wrong payment made 12 minutes before the reset.
+## Guarantees, enforced in code
 
-## Switches (environment variables)
+- **Approval first.** An action runs only for an *approved* proposal, and each proposal can be approved once.
+- **No figures from the model.** Amounts and handles come from the partner's records. The model writes with placeholders, and any digit it types is thrown away.
+- **Exactly-once side effects.** Every partner call carries an idempotency key. Timers are claimed atomically. Partner events are de-duplicated by ID.
+- **Survives restarts and outages.** Timers and webhooks live in the database. Failed actions retry with backoff, then escalate to the partner's support team (`case.needs_attention`).
+- **Append-only audit log.** Database triggers on Postgres and SQLite refuse edits and deletes.
+- **Tenancy.** Partners only see their own cases. Users only see their own.
+- **Fraud goes to a human.** "I was scammed" or "shared my OTP" opens no case. The user gets 1930 and cybercrime.gov.in, and the partner gets a `user.fraud_reported` webhook.
 
-| Variable | Default | What it does |
+## Configuration
+
+| Variable | Default | Meaning |
 | --- | --- | --- |
-| `UNDO_LLM` | `offline` | `offline` = rules and templates, no network. `bedrock` = Amazon Bedrock (needs `UNDO_BEDROCK_MODEL_ID`). |
-| `UNDO_BEDROCK_MODEL_ID` | | A Bedrock model ID your account has access to. |
-| `UNDO_WORKFLOW` | `local` | `local` = in-process timers. `stepfunctions` = AWS Step Functions (needs `UNDO_STATE_MACHINE_ARN`). |
-| `UNDO_PAYMENTS` | `stub` | `stub` = simulated return link. `paytm` = Paytm Payment Gateway sandbox (needs `PAYTM_MID`, `PAYTM_MERCHANT_KEY`). |
-| `PAYTM_BASE_URL` | `https://securestage.paytmpayments.com` | Paytm staging host. |
-| `UNDO_FOLLOWUP_SECONDS` | `60` | How long before the "Day 2" follow-up. |
-| `UNDO_PUBLIC_URL` | `http://localhost:5173` | Base URL used in the recipient link inside messages. |
-| `UNDO_INTERNAL_SECRET` | `dev-secret` | Shared secret for the Step Functions bridge. **Change it on AWS.** |
-| `UNDO_DB_PATH` | `undo.db` | SQLite file. |
+| `UNDO_DATABASE_URL` | `sqlite:///undo.db` | Production: `postgresql+psycopg://user:pass@host:5432/undo` |
+| `UNDO_SANDBOX` | `0` | `1` enables the simulated payment app and `/sandbox/*` routes. **Never in production.** |
+| `UNDO_LLM` / `UNDO_BEDROCK_MODEL_ID` | `offline` | `bedrock` to use Amazon Bedrock |
+| `UNDO_FOLLOWUP_SECONDS` | `86400` | Wait before the reminder and escalation offer |
+| `UNDO_LOOKBACK_DAYS` | `7` | How far back to look for the wrong payment |
+| `UNDO_INLINE_WORKER` | `1` | Run timers and webhooks inside the API. Set `0` and run `python -m undo.worker` separately when you scale out. |
+| `UNDO_CORS_ORIGINS` | `*` | Lock this to your web app's origin in production |
+| `UNDO_MAX_USER_TOKEN_SECONDS` | `3600` | Longest user-token lifetime accepted |
 
-## How the guardrails are enforced in code
-
-- **The model never picks the payment.** `undo/slip_finder.py` finds it with plain code: a first-time payee one edit away from a saved contact.
-- **The model never types a figure.** In `undo/llm.py`, models write with placeholders such as `{AMOUNT}`; code fills them in from the payment record. Any digit in model output is thrown away and the template is used instead.
-- **Nothing runs without approval.** In `undo/engine.py`, `execute()` refuses unless an *approved* proposal of that kind exists. The agent (`undo/agent.py`) only reads and returns a proposal.
-- **The audit log can't be edited.** SQLite triggers in `undo/db.py` reject every `UPDATE` and `DELETE` on `audit_events`.
-- **On AWS**, the agent has no permission to move money. Only the case engine calls Step Functions, and the workflow pauses on a task token at each approval.
-
-## Deploy the demo to AWS
-
-The stack: the container runs on **ECS Express Mode**, the case workflow on **Step Functions**, a small **bridge Lambda** connects the two, and **Bedrock** serves the model. (App Runner stopped taking new customers on 30 April 2026; AWS recommends ECS Express Mode.)
-
-Prerequisites: the AWS CLI v2, the SAM CLI, Docker, and Bedrock model access enabled in the console for the model you pick.
+## Onboard a partner
 
 ```bash
-REGION=ap-south-1
-ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
-REPO=$ACCOUNT.dkr.ecr.$REGION.amazonaws.com/undo
-
-# 1. Build and push the image
-aws ecr create-repository --repository-name undo --region $REGION
-aws ecr get-login-password --region $REGION | docker login --username AWS --password-stdin $ACCOUNT.dkr.ecr.$REGION.amazonaws.com
-docker build --platform linux/amd64 -t $REPO:latest .
-docker push $REPO:latest
-
-# 2. Deploy the stack
-cd infra
-sam build
-sam deploy --guided --capabilities CAPABILITY_IAM --region $REGION \
-  --parameter-overrides ImageUri=$REPO:latest InternalSecret=<a-long-random-string> \
-  BedrockModelId=<model-id-or-empty> FollowupSeconds=60
+cd backend
+alembic upgrade head                                   # create or upgrade the database
+python -m undo.admin create-partner --name "Acme Pay" \
+  --base-url https://psp.example.com/undo-api --webhook-url https://psp.example.com/hooks/undo
 ```
 
-The stack output `AppUrl` is the demo URL. Open the Step Functions console during the demo to show the live execution graph.
-
-Notes:
-- The demo keeps its data in SQLite inside one container, so the stack pins it to one task. For production, move to RDS Postgres.
-- In Step Functions mode the follow-up wait lives in the state machine, so the "Skip to follow-up" button is hidden. Set `FollowupSeconds` low for the demo instead.
-- I couldn't deploy or build the image from the workspace this was written in (no AWS access, no Docker daemon). The template passes `cfn-lint`, and the Step Functions path is covered by tests with a fake AWS client. Do a full test deploy before the finale.
-
-## Paytm sandbox
-
-Set `UNDO_PAYMENTS=paytm`, `PAYTM_MID` and `PAYTM_MERCHANT_KEY` (staging keys from the Paytm dashboard). Undo creates a fixed-amount payment link with the Create Link API (`/link/create`) for the recipient to pay back. It checks for payment with the Fetch Transaction API (`/link/fetchTransaction`), each time the case is viewed.
-
-Check in the sandbox: Paytm's docs don't list the `orderStatus` values, so `adapters/payments.py` treats `SUCCESS` or `TXN_SUCCESS` as paid. Confirm the real value with one test payment.
-
-## What is real and what is simulated
-
-| Part | In this build |
-| --- | --- |
-| Finding the slip, the case workflow, approvals, audit log | Real |
-| Agent (LangGraph) | Real; offline rules by default, Bedrock when switched on |
-| Return link | Simulated by default; real Paytm sandbox when switched on |
-| UPI dispute | Simulated (`UDIR-…` reference). Real filing goes through Paytm's bank and NPCI's dispute system |
-| Escalation to the bank | Drafted for real; "sending" is simulated |
-| Payments history | Synthetic data for one user, Priya |
+This prints the partner's ID and secrets once. The partner then implements `docs/partner-api.md`.
 
 ## Tests
 
@@ -117,14 +90,14 @@ Check in the sandbox: Paytm's docs don't list the `orderStatus` values, so `adap
 cd backend && python -m pytest -q
 ```
 
-20 tests cover the slip finder, the money formatting, the append-only audit log, the whole case (happy path, follow-up, decline, real timer), the HTTP API, and the Step Functions path.
+45 tests: units, every case flow, tenancy, tokens, signatures, idempotency, partner outages and retries, stuck-timer recovery, signed webhooks, and the HTTP partner contract end to end. They run on SQLite, and on Postgres too if one is reachable at `UNDO_TEST_PG`.
 
-## Layout
+## Container
 
-```
-backend/undo/        API, case engine, agent, slip finder, adapters (payments, disputes)
-backend/tests/       pytest suite
-frontend/src/        React + TypeScript: phone app, presenter panel, recipient page
-infra/               Step Functions definition, bridge Lambda, SAM template
-Dockerfile           one image: web app + API on port 8080
-```
+`Dockerfile` builds one image: the web app plus the API on port 8080. It applies migrations at start. Pass `worker` as the command to run the background worker.
+
+## What's next
+
+- Ops console for partner support staff: case queue, the needs-attention list, fraud handoffs.
+- AWS production stack: RDS Postgres, ECS for the API and the worker, Secrets Manager, alarms, the Mumbai region.
+- Data retention: purge closed cases after the partner's retention period.

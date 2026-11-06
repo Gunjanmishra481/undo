@@ -1,28 +1,72 @@
-import { useState } from 'react'
-import type { Case } from './api'
-import Presenter from './Presenter'
-import Recipient from './Recipient'
+import { useEffect, useState } from 'react'
+import { api, initToken, setToken, type Case, type Health } from './api'
+import Demo from './Demo'
+import Logo from './Logo'
+import RecipientPage from './Recipient'
 import UserApp from './UserApp'
 
-// Routes: /            presenter view (user phone + what happens behind the scenes)
-//         /phone       the user's phone screen alone (open on a real phone)
-//         /r/<token>   the recipient's page
+// Routes:
+//   /                   the user's screen (opened from the partner app with ?token=...)
+//   /demo               presenter view: user phone, recipient phone, behind the scenes (sandbox)
+//   /recipient/<id>     the recipient's phone alone (sandbox)
 export default function App() {
   const path = window.location.pathname
-  const [caseNow, setCaseNow] = useState<Case | null>(null)
+  const [token, setTok] = useState<string | null>(() => initToken())
+  const [health, setHealth] = useState<Health | null>(null)
+  const [, setCaseNow] = useState<Case | null>(null)
 
-  if (path.startsWith('/r/')) return <Recipient token={path.slice(3)} />
-  if (path === '/phone') {
+  useEffect(() => {
+    api.health().then(setHealth).catch(() => setHealth(null))
+  }, [])
+
+  if (path.startsWith('/recipient/')) return <RecipientPage requestId={path.split('/')[2]} />
+  if (path === '/demo') return <Demo />
+
+  const signIn = async () => {
+    const s = await api.sandboxSession()
+    setToken(s.token)
+    setTok(s.token)
+  }
+
+  if (!token) {
     return (
       <div className="solo">
-        <UserApp onCase={setCaseNow} />
+        <div className="phone">
+          <header className="phone-head">
+            <Logo size={36} />
+            <div>
+              <div className="brand">Undo</div>
+              <div className="brand-sub">Get back money sent by mistake</div>
+            </div>
+          </header>
+          <div className="thread center">
+            <p className="lead">Open Undo from your payment app to start.</p>
+            {health?.sandbox && (
+              <>
+                <p className="muted small">This server runs the sandbox payment app.</p>
+                <button className="btn btn-go" onClick={signIn}>
+                  Open as Priya (sandbox)
+                </button>
+                <a className="btn btn-quiet" href="/demo">
+                  Presenter view
+                </a>
+              </>
+            )}
+          </div>
+        </div>
       </div>
     )
   }
+
   return (
-    <div className="stage">
-      <UserApp onCase={setCaseNow} />
-      <Presenter caseNow={caseNow} />
+    <div className="solo">
+      <UserApp
+        onCase={setCaseNow}
+        onSessionExpired={() => {
+          setToken(null)
+          setTok(null)
+        }}
+      />
     </div>
   )
 }
