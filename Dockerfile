@@ -1,4 +1,5 @@
-# One image: the built web app served by the FastAPI backend on port 8080.
+# One image: the built web app served by the API on port 8080.
+# Run "worker" as the command for the background worker.
 
 FROM node:22-slim AS web
 WORKDIR /web
@@ -13,8 +14,9 @@ COPY backend/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY backend/ ./
 COPY --from=web /web/dist ./web
+RUN chmod +x docker-entrypoint.sh && useradd --create-home undo
+USER undo
 ENV UNDO_WEB_DIST=/app/web \
-    UNDO_DB_PATH=/tmp/undo.db \
     PYTHONUNBUFFERED=1
 EXPOSE 8080
-CMD ["uvicorn", "undo.api:app", "--host", "0.0.0.0", "--port", "8080"]
+ENTRYPOINT ["./docker-entrypoint.sh"]

@@ -1,303 +1,434 @@
-"""The case engine: the only code that sends anything, and only for approved proposals.
+"""The case engine: the only code that tells the partner to act, and only after approval.
 
-States:  awaiting_approval -> return_requested -> awaiting_escalation_approval -> escalated
-         any open state -> resolved (recipient returned the money)
-         awaiting_approval -> cancelled (user declined)
+Every action runs as a durable timer row ("execute:recover", "followup", ...). A request
+handler commits the decision, then tries the action straight away; if the partner is
+down, the worker retries it later. Partner calls carry idempotency keys, so a retry
+never sends money requests or disputes twice.
+
+States: awaiting_approval -> return_requested -> awaiting_escalation_approval -> escalated
+        any open state -> resolved | cancelled
 """
 from __future__ import annotations
 
-import json
-import secrets
-from typing import Protocol
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
 
 from .agent import build_agent
-from .db import Database, now_iso
+from .config import Settings
 from .llm import OfflineLLM, fill
-from .money import mask_phone, rupees
+from .models import AuditEvent, Case, InboundEvent, Partner, Proposal, Timer, User, WebhookDelivery, utcnow
+from .money import mask_handle, rupees
+from .partners.base import PartnerAdapter
+from .security import new_case_id, new_id
 
-OPEN_STATES = ("awaiting_approval", "return_requested", "awaiting_escalation_approval", "escalated")
-MAX_REMINDERS = 2
+log = logging.getLogger("undo.engine")
+
+OPEN = ("awaiting_approval", "return_requested", "awaiting_escalation_approval", "escalated")
+MAX_TIMER_ATTEMPTS = 8
 
 
 class NotAllowed(Exception):
-    """Raised when an action is attempted without the approval it needs."""
+    """An action was attempted without the approval or state it needs."""
 
 
-class Orchestrator(Protocol):
-    def case_opened(self, case_id: str) -> None: ...
-    def approved(self, proposal: dict) -> None: ...
-    def resolved(self, case_id: str) -> None: ...
+class NotFound(Exception):
+    pass
+
+
+def backoff(attempts: int) -> timedelta:
+    return timedelta(seconds=min(3600, 5 * 2 ** attempts))
 
 
 class Engine:
-    def __init__(self, db: Database, llm: OfflineLLM, payments, disputes, public_url: str) -> None:
-        self.db = db
+    def __init__(self, sessions: sessionmaker[Session], llm: OfflineLLM, adapters, settings: Settings) -> None:
+        self.sessions = sessions
         self.llm = llm
-        self.payments = payments
-        self.disputes = disputes
-        self.public_url = public_url.rstrip("/")
-        self.orchestrator: Orchestrator | None = None
-        self.agent = build_agent(db, llm)
+        self.adapters = adapters  # AdapterRegistry: .get(partner) -> PartnerAdapter
+        self.settings = settings
+        self.agent = build_agent(llm, lambda st: st["adapter"], settings.lookback_days)
 
-    # ---------- reading ----------
+    # ================= helpers =================
 
-    def facts(self, case: dict) -> dict:
-        p = self.db.one("SELECT * FROM payments WHERE id = ?", case["payment_id"])
-        c = self.db.one("SELECT * FROM contacts WHERE id = ?", case["intended_contact_id"])
-        return {
-            "case_id": case["id"],
-            "payment_id": p["id"],
-            "amount_paise": p["amount_paise"],
-            "paid_at": p["created_at"],
-            "wrong_phone": p["payee_phone"],
-            "wrong_name": p["payee_name"],
-            "intended_name": c["name"],
-            "intended_relation": c["relation"],
-            "intended_phone": c["phone"],
-            "slip_kind": case["slip_kind"],
-            "dispute_ref": case.get("dispute_ref") or "",
-        }
+    def _adapter(self, partner: Partner) -> PartnerAdapter:
+        return self.adapters.get(partner)
 
-    def view(self, case_id: str) -> dict:
-        case = self.db.one("SELECT * FROM cases WHERE id = ?", case_id)
+    @staticmethod
+    def _audit(s: Session, case: Case, actor: str, kind: str, summary: str, **detail: Any) -> None:
+        s.add(AuditEvent(case_id=case.id, partner_id=case.partner_id, actor=actor, kind=kind,
+                         summary=summary, detail=detail))
+
+    def _webhook(self, s: Session, partner_id: str, event_type: str, data: dict) -> None:
+        s.add(WebhookDelivery(id=new_id("whd"), partner_id=partner_id, event_type=event_type, payload=data))
+
+    def _case_webhook(self, s: Session, case: Case, event_type: str) -> None:
+        user = s.get(User, case.user_id)
+        self._webhook(s, case.partner_id, event_type, {
+            "case_id": case.id, "state": case.state, "user_id": user.external_id,
+            "amount_paise": case.amount_paise, "txn_id": case.txn_id,
+        })
+
+    @staticmethod
+    def _timer(s: Session, case: Case, kind: str, due: datetime | None = None) -> Timer:
+        t = Timer(id=new_id("tmr"), case_id=case.id, kind=kind, due_at=due or utcnow())
+        s.add(t)
+        return t
+
+    @staticmethod
+    def _lock_case(s: Session, case_id: str) -> Case:
+        case = s.execute(select(Case).where(Case.id == case_id).with_for_update()).scalar_one_or_none()
         if not case:
-            raise KeyError(case_id)
-        f = self.facts(case)
-        proposals = self.db.all(
-            "SELECT id, kind, title, body, status, created_at, decided_at FROM proposals"
-            " WHERE case_id = ? ORDER BY created_at", case_id,
-        )
-        events = self.db.all(
-            "SELECT seq, ts, actor, kind, summary, detail FROM audit_events WHERE case_id = ? ORDER BY seq",
-            case_id,
-        )
-        for e in events:
-            e["detail"] = json.loads(e["detail"])
+            raise NotFound(case_id)
+        return case
+
+    def facts(self, case: Case) -> dict:
         return {
-            "id": case["id"],
-            "state": case["state"],
-            "created_at": case["created_at"],
-            "user_message": case["user_message"],
-            "explanation": case["explanation"],
-            "amount": rupees(f["amount_paise"]),
-            "wrong_number": mask_phone(f["wrong_phone"]),
-            "wrong_name": f["wrong_name"].title(),
-            "intended_number": mask_phone(f["intended_phone"]),
-            "intended_name": f["intended_name"],
-            "intended_relation": f["intended_relation"],
-            "slip_kind": case["slip_kind"],
-            "recipient_url": f"{self.public_url}/r/{case['recipient_token']}",
-            "return_link_url": case["return_link_url"],
-            "dispute_ref": case["dispute_ref"],
-            "followups": case["followups"],
-            "proposals": proposals,
-            "events": events,
+            "case_id": case.id, "txn_id": case.txn_id, "amount_paise": case.amount_paise, "paid_at": case.paid_at,
+            "payee_handle": case.payee_handle, "payee_name": case.payee_name,
+            "intended_handle": case.intended_handle, "intended_name": case.intended_name,
+            "intended_label": case.intended_label, "slip_kind": case.slip_kind,
+            "positions": case.slip_positions, "dispute_ref": case.dispute_ref,
         }
 
-    def recent_payments(self) -> list[dict]:
-        rows = self.db.all("SELECT * FROM payments ORDER BY created_at DESC LIMIT 10")
-        names = {c["phone"]: c for c in self.db.all("SELECT * FROM contacts")}
+    def get_user(self, s: Session, partner: Partner, external_id: str) -> User:
+        user = s.execute(
+            select(User).where(User.partner_id == partner.id, User.external_id == external_id)
+        ).scalar_one_or_none()
+        if user:
+            return user
+        user = User(id=new_id("usr"), partner_id=partner.id, external_id=external_id)
+        try:
+            with s.begin_nested():
+                s.add(user)
+        except IntegrityError:  # created concurrently
+            return s.execute(
+                select(User).where(User.partner_id == partner.id, User.external_id == external_id)
+            ).scalar_one()
+        return user
+
+    # ================= reading =================
+
+    def view(self, s: Session, case: Case) -> dict:
+        events = s.execute(select(AuditEvent).where(AuditEvent.case_id == case.id).order_by(AuditEvent.id)).scalars()
+        next_followup = s.execute(
+            select(Timer.due_at).where(Timer.case_id == case.id, Timer.kind == "followup", Timer.status == "pending")
+        ).scalar_one_or_none()
+        return {
+            "id": case.id,
+            "state": case.state,
+            "created_at": case.created_at.isoformat(),
+            "updated_at": case.updated_at.isoformat(),
+            "user_message": case.user_message,
+            "explanation": case.explanation,
+            "amount": rupees(case.amount_paise),
+            "amount_paise": case.amount_paise,
+            "paid_at": case.paid_at.isoformat(),
+            "txn_id": case.txn_id,
+            "wrong_handle": mask_handle(case.payee_handle),
+            "wrong_name": case.payee_name.title(),
+            "intended_handle": mask_handle(case.intended_handle),
+            "intended_name": case.intended_name.title(),
+            "intended_label": case.intended_label,
+            "slip_kind": case.slip_kind,
+            "positions": case.slip_positions,
+            "collect_request_id": case.collect_request_id,
+            "dispute_ref": case.dispute_ref,
+            "escalation_ref": case.escalation_ref,
+            "reminders": case.reminders,
+            "next_followup_at": next_followup.isoformat() if next_followup else None,
+            "closed_reason": case.closed_reason,
+            "proposals": [
+                {"id": p.id, "kind": p.kind, "title": p.title, "body": p.body, "status": p.status,
+                 "created_at": p.created_at.isoformat(),
+                 "decided_at": p.decided_at.isoformat() if p.decided_at else None}
+                for p in case.proposals
+            ],
+            "events": [
+                {"seq": e.id, "ts": e.ts.isoformat(), "actor": e.actor, "kind": e.kind,
+                 "summary": e.summary, "detail": e.detail}
+                for e in events
+            ],
+        }
+
+    def get_case(self, partner: Partner, case_id: str, external_user: str | None = None) -> dict:
+        with self.sessions() as s:
+            case = s.get(Case, case_id)
+            if not case or case.partner_id != partner.id:
+                raise NotFound(case_id)
+            if external_user is not None and s.get(User, case.user_id).external_id != external_user:
+                raise NotFound(case_id)  # users only ever see their own cases
+            return self.view(s, case)
+
+    def list_cases(self, partner: Partner, external_user: str | None = None, limit: int = 50) -> list[dict]:
+        with self.sessions() as s:
+            q = select(Case).where(Case.partner_id == partner.id).order_by(Case.created_at.desc()).limit(limit)
+            if external_user is not None:
+                q = q.join(User, User.id == Case.user_id).where(User.external_id == external_user)
+            return [
+                {"id": c.id, "state": c.state, "amount": rupees(c.amount_paise), "created_at": c.created_at.isoformat(),
+                 "wrong_handle": mask_handle(c.payee_handle)}
+                for c in s.execute(q).scalars()
+            ]
+
+    def recent_payments(self, partner: Partner, external_user: str, limit: int = 10) -> list[dict]:
+        adapter = self._adapter(partner)
+        since = datetime.now(timezone.utc) - timedelta(days=self.settings.lookback_days)
+        labels = {p.handle: p.label or p.name.title() for p in adapter.saved_payees(external_user)}
+        rows = adapter.recent_payments(external_user, since)[:limit]
         return [
-            {
-                "id": r["id"],
-                "created_at": r["created_at"],
-                "amount": rupees(r["amount_paise"]),
-                "to": names[r["payee_phone"]]["name"] if r["payee_phone"] in names else r["payee_name"].title(),
-                "number": mask_phone(r["payee_phone"]),
-                "note": r["note"],
-            }
-            for r in rows
+            {"txn_id": p.txn_id, "paid_at": p.paid_at.isoformat(), "amount": rupees(p.amount_paise),
+             "to": labels.get(p.payee_handle, p.payee_name.title()), "handle": mask_handle(p.payee_handle),
+             "note": p.note}
+            for p in rows
         ]
 
-    # ---------- the agent proposes ----------
+    # ================= the agent proposes =================
 
-    def open_case(self, message: str) -> dict:
-        result = self.agent.invoke({"message": message})
-        slip = result.get("slip")
-        if not slip:
-            return {"case": None, "reply": result["explanation"]}
+    def open_case(self, partner: Partner, external_user: str, message: str) -> dict:
+        adapter = self._adapter(partner)
+        result = self.agent.invoke({"user": external_user, "message": message, "adapter": adapter})
+        outcome = result["outcome"]
 
-        existing = self.db.one(
-            "SELECT id FROM cases WHERE payment_id = ? AND state IN (%s)" % ",".join("?" * len(OPEN_STATES)),
-            slip.payment["id"], *OPEN_STATES,
-        )
-        if existing:
-            return {"case": self.view(existing["id"]), "reply": "You already have an open case for this payment."}
+        with self.sessions.begin() as s:
+            user = self.get_user(s, partner, external_user)
+            if outcome == "fraud":
+                self._webhook(s, partner.id, "user.fraud_reported", {"user_id": external_user, "message": message})
+                return {"case": None, "reply": result["explanation"], "outcome": outcome}
+            if outcome != "slip":
+                return {"case": None, "reply": result["explanation"], "outcome": outcome}
 
-        case_id = "UD-" + str(secrets.randbelow(9000) + 1000)
-        while self.db.one("SELECT 1 FROM cases WHERE id = ?", case_id):
-            case_id = "UD-" + str(secrets.randbelow(9000) + 1000)
-        facts = dict(slip.facts(), case_id=case_id)
+            f = result["facts"]
+            existing = s.execute(
+                select(Case).where(Case.partner_id == partner.id, Case.txn_id == f["txn_id"], Case.state.in_(OPEN))
+            ).scalar_one_or_none()
+            if existing:
+                return {"case": self.view(s, existing), "reply": "You already have an open case for this payment.",
+                        "outcome": "existing"}
 
-        with self.db.tx() as c:
-            c.execute(
-                "INSERT INTO cases (id, created_at, user_message, payment_id, intended_contact_id, slip_kind,"
-                " explanation, state, recipient_token) VALUES (?,?,?,?,?,?,?,?,?)",
-                (case_id, now_iso(), message, slip.payment["id"], slip.contact["id"], slip.kind,
-                 result["explanation"], "awaiting_approval", secrets.token_urlsafe(12)),
+            case = Case(
+                id=new_case_id(), partner_id=partner.id, user_id=user.id, state="awaiting_approval",
+                user_message=message, explanation=result["explanation"], txn_id=f["txn_id"],
+                amount_paise=f["amount_paise"], paid_at=f["paid_at"], payee_handle=f["payee_handle"],
+                payee_name=f["payee_name"], intended_handle=f["intended_handle"], intended_name=f["intended_name"],
+                intended_label=f["intended_label"], slip_kind=f["slip_kind"], slip_positions=f["positions"],
             )
-        self.db.audit(case_id, "user", "case_opened", "Asked for help", message=message)
-        self.db.audit(
-            case_id, "agent", "payment_matched",
-            fill("Matched {AMOUNT} to {WRONG_NUMBER} at {TIME}", facts),
-            payment_id=slip.payment["id"], slip=slip.kind, positions=slip.positions,
-            intended=mask_phone(slip.contact["phone"]), other_candidates=result.get("alternatives", 0),
-        )
-        self._propose(
-            case_id, "recover",
-            "Ask for the money back and raise a UPI dispute",
-            fill(
-                "Send {WRONG_NAME} a one-tap request to return {AMOUNT}, with up to two reminders, "
-                "and file a UPI dispute with the payment as evidence.", facts,
-            ),
-        )
-        if self.orchestrator:
-            self.orchestrator.case_opened(case_id)
-        return {"case": self.view(case_id), "reply": result["explanation"]}
+            s.add(case)
+            s.flush()
+            f["case_id"] = case.id
+            self._audit(s, case, "user", "case_opened", "Asked for help", message=message)
+            self._audit(s, case, "agent", "payment_matched", fill("Matched {AMOUNT} to {WRONG_HANDLE} at {TIME}", f),
+                        txn_id=f["txn_id"], slip=f["slip_kind"], positions=f["positions"],
+                        other_candidates=result.get("alternatives", 0))
+            self._propose(s, case, "recover", "Ask for the money back and raise a UPI dispute", fill(
+                "Send {WRONG_NAME} a UPI request to return {AMOUNT}, with a reminder if needed, "
+                "and file a UPI dispute with the payment as evidence.", f))
+            self._case_webhook(s, case, "case.opened")
+            s.flush()
+            s.refresh(case)
+            return {"case": self.view(s, case), "reply": result["explanation"], "outcome": outcome}
 
-    def _propose(self, case_id: str, kind: str, title: str, body: str) -> str:
-        pid = "pr_" + secrets.token_hex(4)
-        with self.db.tx() as c:
-            c.execute(
-                "INSERT INTO proposals (id, case_id, kind, title, body, status, created_at) VALUES (?,?,?,?,?,?,?)",
-                (pid, case_id, kind, title, body, "pending", now_iso()),
-            )
-        self.db.audit(case_id, "agent", "proposed", title, proposal_id=pid, proposal_kind=kind)
-        return pid
+    def _propose(self, s: Session, case: Case, kind: str, title: str, body: str) -> Proposal:
+        p = Proposal(id=new_id("prp"), case_id=case.id, kind=kind, title=title, body=body, status="pending")
+        s.add(p)
+        self._audit(s, case, "agent", "proposed", title, proposal_id=p.id, proposal_kind=kind)
+        return p
 
-    # ---------- the user decides ----------
+    # ================= the user decides =================
 
-    def approve(self, proposal_id: str) -> dict:
-        prop = self._pending(proposal_id)
-        with self.db.tx() as c:
-            c.execute("UPDATE proposals SET status='approved', decided_at=? WHERE id=?", (now_iso(), proposal_id))
-        self.db.audit(prop["case_id"], "user", "approved", f"Approved: {prop['title']}", proposal_id=proposal_id)
-        prop["status"] = "approved"
-        if self.orchestrator:
-            self.orchestrator.approved(prop)
-        else:
-            self.execute(prop["case_id"], prop["kind"])
-        return self.view(prop["case_id"])
-
-    def reject(self, proposal_id: str) -> dict:
-        prop = self._pending(proposal_id)
-        with self.db.tx() as c:
-            c.execute("UPDATE proposals SET status='rejected', decided_at=? WHERE id=?", (now_iso(), proposal_id))
-            if prop["kind"] == "recover":
-                c.execute("UPDATE cases SET state='cancelled', closed_at=? WHERE id=?", (now_iso(), prop["case_id"]))
+    def decide(self, partner: Partner, external_user: str, proposal_id: str, approve: bool) -> dict:
+        timer_id = None
+        with self.sessions.begin() as s:
+            prop = s.get(Proposal, proposal_id)
+            if not prop:
+                raise NotFound(proposal_id)
+            case = self._lock_case(s, prop.case_id)
+            if case.partner_id != partner.id or s.get(User, case.user_id).external_id != external_user:
+                raise NotFound(proposal_id)
+            if case.state not in OPEN:
+                raise NotAllowed(f"Case is {case.state}")
+            changed = s.execute(
+                update(Proposal).where(Proposal.id == prop.id, Proposal.status == "pending")
+                .values(status="approved" if approve else "rejected", decided_at=utcnow())
+            ).rowcount
+            if not changed:
+                raise NotAllowed(f"Proposal is already {prop.status}")
+            s.refresh(prop)
+            if approve:
+                self._audit(s, case, "user", "approved", f"Approved: {prop.title}", proposal_id=prop.id)
+                timer_id = self._timer(s, case, f"execute:{prop.kind}").id
             else:
-                c.execute("UPDATE cases SET state='return_requested' WHERE id=?", (prop["case_id"],))
-        self.db.audit(prop["case_id"], "user", "rejected", f"Declined: {prop['title']}", proposal_id=proposal_id)
-        if prop["kind"] == "recover" and self.orchestrator:
-            self.orchestrator.resolved(prop["case_id"])
-        return self.view(prop["case_id"])
+                self._audit(s, case, "user", "rejected", f"Declined: {prop.title}", proposal_id=prop.id)
+                if prop.kind == "recover":
+                    self._close(s, case, "cancelled", "user_declined")
+                else:
+                    case.state = "return_requested"
+                    self._case_webhook(s, case, "case.updated")
+        if timer_id:
+            self.run_timer(timer_id)  # act now; the worker retries if the partner is unavailable
+        return self.get_case(partner, prop.case_id)
 
-    def _pending(self, proposal_id: str) -> dict:
-        prop = self.db.one("SELECT * FROM proposals WHERE id = ?", proposal_id)
+    # ================= the engine acts =================
+
+    def run_timer(self, timer_id: str) -> bool:
+        """Claim and run one timer. Returns True if it ran successfully."""
+        with self.sessions.begin() as s:
+            claimed = s.execute(
+                update(Timer).where(Timer.id == timer_id, Timer.status == "pending")
+                .values(status="running", claimed_at=utcnow())
+            ).rowcount
+            if not claimed:
+                return False
+            timer = s.get(Timer, timer_id)
+            kind, case_id, attempts = timer.kind, timer.case_id, timer.attempts
+        try:
+            with self.sessions.begin() as s:
+                case = self._lock_case(s, case_id)
+                partner = s.get(Partner, case.partner_id)
+                if case.state in OPEN:
+                    if kind.startswith("execute:"):
+                        self._execute(s, partner, case, kind.split(":", 1)[1])
+                    elif kind == "followup":
+                        self._followup(s, partner, case)
+                s.execute(update(Timer).where(Timer.id == timer_id).values(status="fired"))
+            return True
+        except Exception as e:  # noqa: BLE001 - any failure is retried with backoff
+            log.warning("timer %s (%s) failed: %s", timer_id, kind, e)
+            with self.sessions.begin() as s:
+                give_up = attempts + 1 >= MAX_TIMER_ATTEMPTS
+                s.execute(update(Timer).where(Timer.id == timer_id).values(
+                    status="failed" if give_up else "pending", attempts=attempts + 1, last_error=str(e)[:2000],
+                    due_at=utcnow() + backoff(attempts),
+                ))
+                case = s.get(Case, case_id)
+                if case and attempts == 0:
+                    self._audit(s, case, "system", "action_delayed",
+                                "The payment app didn’t respond; retrying automatically", error=str(e)[:300])
+                if case and give_up:
+                    self._audit(s, case, "system", "action_failed", "Action failed; sent to the support team")
+                    self._case_webhook(s, case, "case.needs_attention")
+            return False
+
+    def _execute(self, s: Session, partner: Partner, case: Case, kind: str) -> None:
+        prop = s.execute(
+            select(Proposal).where(Proposal.case_id == case.id, Proposal.kind == kind, Proposal.status == "approved")
+        ).scalar_one_or_none()
         if not prop:
-            raise KeyError(proposal_id)
-        if prop["status"] != "pending":
-            raise NotAllowed(f"Proposal is already {prop['status']}")
-        return prop
-
-    # ---------- the engine acts (approved proposals only) ----------
-
-    def execute(self, case_id: str, kind: str) -> dict:
-        prop = self.db.one(
-            "SELECT * FROM proposals WHERE case_id = ? AND kind = ? AND status = 'approved'", case_id, kind
-        )
-        if not prop:
-            raise NotAllowed(f"No approved '{kind}' proposal for {case_id}")
-        case = self.db.one("SELECT * FROM cases WHERE id = ?", case_id)
-        if case["state"] not in OPEN_STATES:
-            return self.view(case_id)
+            raise NotAllowed(f"No approved '{kind}' proposal for {case.id}")
+        adapter = self._adapter(partner)
+        user = s.get(User, case.user_id).external_id
         f = self.facts(case)
 
         if kind == "recover":
-            recipient_url = f"{self.public_url}/r/{case['recipient_token']}"
-            link = self.payments.create_return_link(case_id, f["amount_paise"], recipient_url)
-            ref = self.disputes.file(case_id, f["payment_id"], f["amount_paise"])
-            with self.db.tx() as c:
-                c.execute(
-                    "UPDATE cases SET state='return_requested', return_link_id=?, return_link_url=?, dispute_ref=? WHERE id=?",
-                    (link.link_id, link.url, ref, case_id),
-                )
-            self.db.audit(case_id, "system", "return_requested",
-                          fill("Return request for {AMOUNT} sent to {WRONG_NUMBER}", f), link_id=link.link_id)
-            self.db.audit(case_id, "system", "dispute_filed", f"UPI dispute filed: {ref}", dispute_ref=ref)
-
+            rid = adapter.send_collect_request(
+                user, case.id, case.payee_handle, case.amount_paise,
+                f"Return of money sent by mistake ({case.id})", key=f"{case.id}:collect",
+            )
+            ref = adapter.raise_dispute(user, case.id, case.txn_id, case.amount_paise,
+                                        "Credited to wrong beneficiary", key=f"{case.id}:dispute")
+            case.collect_request_id, case.dispute_ref, case.state = rid, ref, "return_requested"
+            self._audit(s, case, "system", "return_requested",
+                        fill("Request to return {AMOUNT} sent to {WRONG_HANDLE}", f), request_id=rid)
+            self._audit(s, case, "system", "dispute_filed", f"UPI dispute filed: {ref}", dispute_ref=ref)
+            self._timer(s, case, "followup", utcnow() + timedelta(seconds=self.settings.followup_seconds))
         elif kind == "escalate":
-            with self.db.tx() as c:
-                c.execute("UPDATE cases SET state='escalated' WHERE id=?", (case_id,))
-            self.db.audit(case_id, "system", "escalation_sent",
-                          "Escalation sent to the beneficiary bank (simulated in the demo)")
+            ref = adapter.escalate(user, case.id, case.dispute_ref, prop.body, key=f"{case.id}:escalate")
+            case.escalation_ref, case.state = ref, "escalated"
+            self._audit(s, case, "system", "escalation_sent", f"Escalation sent to the recipient’s bank: {ref}",
+                        escalation_ref=ref)
+        prop.status = "executed"
+        self._case_webhook(s, case, "case.updated")
 
-        with self.db.tx() as c:
-            c.execute("UPDATE proposals SET status='executed' WHERE id=?", (prop["id"],))
-        return self.view(case_id)
+    def _followup(self, s: Session, partner: Partner, case: Case) -> None:
+        if case.state != "return_requested":
+            return
+        adapter = self._adapter(partner)
+        status = adapter.collect_request_status(case.collect_request_id)
+        if status == "paid":
+            self._resolve(s, partner, case, actor="recipient")
+            return
+        if status == "pending":
+            adapter.remind_collect_request(case.collect_request_id, key=f"{case.id}:remind:{case.reminders + 1}")
+            case.reminders += 1
+            self._audit(s, case, "system", "reminder_sent", "Reminder sent to the recipient")
+        self._offer_escalation(s, partner, case, why="no reply yet" if status == "pending" else status)
 
-    def followup(self, case_id: str) -> dict:
-        """Called by the timer. Sends one reminder (covered by the 'recover' approval)
-        and drafts an escalation that needs a new approval."""
-        case = self.db.one("SELECT * FROM cases WHERE id = ?", case_id)
-        if not case or case["state"] != "return_requested":
-            return self.view(case_id) if case else {}
-        if self.check_returned(case_id):
-            return self.view(case_id)
-        f = self.facts(case)
-        if case["followups"] < MAX_REMINDERS:
-            reminder = fill(self.llm.followup_template(f), f, link=case["return_link_url"] or "")
-            with self.db.tx() as c:
-                c.execute("UPDATE cases SET followups = followups + 1 WHERE id=?", (case_id,))
-            self.db.audit(case_id, "system", "reminder_sent", "Reminder sent to the recipient", message=reminder)
-        if not self.db.one("SELECT 1 FROM proposals WHERE case_id=? AND kind='escalate'", case_id):
-            draft = fill(self.llm.escalation_template(f), f)
-            self._propose(case_id, "escalate", "Escalate to the recipient’s bank", draft)
-            with self.db.tx() as c:
-                c.execute("UPDATE cases SET state='awaiting_escalation_approval' WHERE id=?", (case_id,))
-        return self.view(case_id)
+    def _offer_escalation(self, s: Session, partner: Partner, case: Case, why: str) -> None:
+        exists = s.execute(select(Proposal.id).where(Proposal.case_id == case.id, Proposal.kind == "escalate")).first()
+        if exists:
+            return
+        self._propose(s, case, "escalate", "Escalate to the recipient’s bank",
+                      fill(self.llm.escalation_template(self.facts(case)), self.facts(case)))
+        case.state = "awaiting_escalation_approval"
+        user = s.get(User, case.user_id).external_id
+        self._adapter(partner).notify_user(
+            user, case.id, "Your OK is needed",
+            f"The recipient hasn’t returned {rupees(case.amount_paise)} ({why}). Approve the escalation to their bank?",
+            key=f"{case.id}:notify:escalation",
+        )
+        self._case_webhook(s, case, "case.action_required")
 
-    # ---------- the recipient ----------
+    # ================= closing =================
 
-    def recipient_view(self, token: str) -> dict:
-        case = self.db.one("SELECT * FROM cases WHERE recipient_token = ?", token)
-        if not case:
-            raise KeyError(token)
-        f = self.facts(case)
-        return {
-            "amount": rupees(f["amount_paise"]),
-            "sent_on": f["paid_at"],
-            "case_id": case["id"],
-            "state": case["state"],
-            "requested": case["state"] in ("return_requested", "awaiting_escalation_approval", "escalated"),
-            "returned": case["state"] == "resolved",
-            "pay_url": case["return_link_url"] if self.payments.name != "stub" else None,
-        }
+    def _close(self, s: Session, case: Case, state: str, reason: str) -> None:
+        case.state, case.closed_reason, case.closed_at = state, reason, utcnow()
+        s.execute(update(Timer).where(Timer.case_id == case.id, Timer.status == "pending").values(status="cancelled"))
+        s.execute(update(Proposal).where(Proposal.case_id == case.id, Proposal.status == "pending")
+                  .values(status="withdrawn"))
+        self._case_webhook(s, case, f"case.{state}")
 
-    def recipient_return(self, token: str) -> dict:
-        case = self.db.one("SELECT * FROM cases WHERE recipient_token = ?", token)
-        if not case:
-            raise KeyError(token)
-        if case["state"] not in ("return_requested", "awaiting_escalation_approval", "escalated"):
-            raise NotAllowed("No return has been requested for this payment")
-        if self.payments.name == "stub":
-            self.payments.mark_paid(case["return_link_id"])
-        self.check_returned(case["id"])
-        return self.recipient_view(token)
+    def _resolve(self, s: Session, partner: Partner, case: Case, actor: str) -> None:
+        adapter = self._adapter(partner)
+        user = s.get(User, case.user_id).external_id
+        if case.dispute_ref:
+            adapter.withdraw_dispute(case.dispute_ref, "money returned", key=f"{case.id}:withdraw")
+        self._audit(s, case, actor, "money_returned", fill("{AMOUNT} returned. Case closed.", self.facts(case)))
+        self._close(s, case, "resolved", "money_returned")
+        adapter.notify_user(user, case.id, "Money back", f"{rupees(case.amount_paise)} has been returned to you.",
+                            key=f"{case.id}:notify:resolved")
 
-    def check_returned(self, case_id: str) -> bool:
-        case = self.db.one("SELECT * FROM cases WHERE id = ?", case_id)
-        if not case or not case["return_link_id"] or case["state"] == "resolved":
-            return bool(case and case["state"] == "resolved")
-        if not self.payments.is_paid(case["return_link_id"]):
-            return False
-        f = self.facts(case)
-        with self.db.tx() as c:
-            c.execute("UPDATE cases SET state='resolved', closed_at=? WHERE id=?", (now_iso(), case_id))
-            c.execute("UPDATE proposals SET status='withdrawn' WHERE case_id=? AND status='pending'", (case_id,))
-        if case["dispute_ref"]:
-            self.disputes.close(case["dispute_ref"], "money returned")
-        self.db.audit(case_id, "recipient", "money_returned", fill("{AMOUNT} returned. Case closed.", f))
-        if self.orchestrator:
-            self.orchestrator.resolved(case_id)
-        return True
+    # ================= partner events =================
+
+    def handle_partner_event(self, partner: Partner, event_id: str, event_type: str, data: dict) -> str:
+        """Apply a partner event once. Returns 'applied', 'duplicate' or 'ignored'."""
+        with self.sessions.begin() as s:
+            try:
+                with s.begin_nested():
+                    s.add(InboundEvent(partner_id=partner.id, event_id=event_id, event_type=event_type))
+            except IntegrityError:
+                return "duplicate"
+            rid = data.get("request_id")
+            case = None
+            if rid:
+                case = s.execute(
+                    select(Case).where(Case.partner_id == partner.id, Case.collect_request_id == rid).with_for_update()
+                ).scalar_one_or_none()
+            elif data.get("dispute_ref"):
+                case = s.execute(
+                    select(Case).where(Case.partner_id == partner.id, Case.dispute_ref == data["dispute_ref"])
+                    .with_for_update()
+                ).scalar_one_or_none()
+            if not case or case.state not in OPEN:
+                return "ignored"
+
+            if event_type == "collect_request.paid":
+                self._resolve(s, partner, case, actor="recipient")
+            elif event_type in ("collect_request.declined", "collect_request.expired"):
+                word = event_type.split(".")[1]
+                self._audit(s, case, "recipient" if word == "declined" else "partner", f"request_{word}",
+                            f"The recipient’s request was {word}")
+                if case.state == "return_requested":
+                    s.execute(update(Timer).where(Timer.case_id == case.id, Timer.kind == "followup",
+                                                  Timer.status == "pending").values(status="cancelled"))
+                    self._offer_escalation(s, partner, case, why=word)
+            elif event_type == "dispute.updated":
+                status = str(data.get("status", ""))
+                self._audit(s, case, "partner", "dispute_updated", f"Dispute update: {status}", status=status)
+                if status == "resolved_credited":
+                    self._resolve(s, partner, case, actor="partner")
+            else:
+                return "ignored"
+            return "applied"

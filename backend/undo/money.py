@@ -1,4 +1,4 @@
-"""Money and phone-number helpers. Amounts are always integer paise."""
+"""Money and handle helpers. Amounts are always integer paise."""
 from __future__ import annotations
 
 import re
@@ -21,12 +21,17 @@ def rupees(paise: int) -> str:
     return f"{sign}₹{digits}" + (f".{frac:02d}" if frac else "")
 
 
-def mask_phone(phone: str) -> str:
-    """'9876544512' -> '98xxxx4512' (first two and last four digits stay visible)."""
-    p = re.sub(r"\D", "", phone)
-    if len(p) < 7:
-        return p
-    return p[:2] + "x" * (len(p) - 6) + p[-4:]
+def mask_handle(handle: str) -> str:
+    """Hide the middle of a mobile number or UPI ID, keeping its length so positions still line up.
+
+    '9876544512' -> '98xxxx4512'; 'ramesh.k@okicici' -> 'raxxxx.k@okicici'
+    """
+    local, at, psp = handle.partition("@")
+    n = len(local)
+    if n <= 4:
+        return handle
+    tail = 4 if local.isdigit() and n >= 8 else 2  # mobile numbers show the last four, like bank apps
+    return local[:2] + "x" * (n - 2 - tail) + local[n - tail:] + at + psp
 
 
 _AMOUNT = re.compile(
@@ -39,7 +44,6 @@ _BARE_NUMBER = re.compile(r"\b(\d{1,3}(?:,\d{2,3})+|\d{2,7})(?:\.\d{1,2})?\b")
 def parse_amount_paise(text: str) -> int | None:
     """Find an amount in free text: '₹5,000', 'Rs 5000', '5000 rupees', or a bare '5000'."""
     m = _AMOUNT.search(text)
-    raw = None
     if m:
         raw = m.group(1) or m.group(2)
     else:

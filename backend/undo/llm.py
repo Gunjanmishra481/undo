@@ -11,35 +11,45 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from .config import settings
-from .money import mask_phone, parse_amount_paise, rupees
+from .money import mask_handle, parse_amount_paise, rupees
 
 # India has no daylight saving, so a fixed offset works on every OS
 # (Windows has no time-zone database for zoneinfo).
 IST = timezone(timedelta(hours=5, minutes=30), "IST")
 
+FRAUD_WORDS = (
+    "scam", "fraud", "cheat", "cheated", "otp", "hacked", "stolen", "phishing", "fake call",
+    "kyc", "lottery", "screen share", "anydesk", "unauthori",
+)
 
-def ist_time(iso: str) -> str:
+
+def ist_time(dt: datetime) -> str:
     # "%-I" is not supported on Windows, so strip the leading zero by hand.
-    return datetime.fromisoformat(iso).astimezone(IST).strftime("%I:%M %p").lstrip("0")
+    return dt.astimezone(IST).strftime("%I:%M %p").lstrip("0")
 
 
-def ist_date(iso: str) -> str:
-    d = datetime.fromisoformat(iso).astimezone(IST)
+def ist_date(dt: datetime) -> str:
+    d = dt.astimezone(IST)
     return f"{d.day} {d.strftime('%b')}"
+
+
+def handle_word(handle: str) -> str:
+    return "UPI ID" if "@" in handle else "number"
 
 
 def fill(template: str, facts: dict, link: str = "") -> str:
     values = {
         "AMOUNT": rupees(facts["amount_paise"]),
-        "WRONG_NUMBER": mask_phone(facts["wrong_phone"]),
-        "WRONG_NAME": facts["wrong_name"].title(),
-        "INTENDED_NAME": facts["intended_name"],
-        "INTENDED_RELATION": (facts.get("intended_relation") or "contact").lower(),
-        "INTENDED_NUMBER": mask_phone(facts["intended_phone"]),
+        "WRONG_HANDLE": mask_handle(facts["payee_handle"]),
+        "WRONG_NAME": facts["payee_name"].title(),
+        "INTENDED_NAME": facts["intended_name"].title(),
+        "INTENDED_LABEL": (facts.get("intended_label") or "saved payee").lower(),
+        "INTENDED_HANDLE": mask_handle(facts["intended_handle"]),
+        "HANDLE_WORD": handle_word(facts["intended_handle"]),
         "TIME": ist_time(facts["paid_at"]),
         "DATE": ist_date(facts["paid_at"]),
         "LINK": link,
-        "DISPUTE_REF": facts.get("dispute_ref", ""),
+        "DISPUTE_REF": facts.get("dispute_ref") or "pending",
         "CASE_ID": facts.get("case_id", ""),
     }
     return re.sub(r"\{([A-Z_]+)\}", lambda m: values.get(m.group(1), m.group(0)), template)
@@ -47,11 +57,14 @@ def fill(template: str, facts: dict, link: str = "") -> str:
 
 def slip_sentence(facts: dict) -> str:
     pos = facts["positions"]
-    n = len(facts["wrong_phone"])
+    local_len = len(facts["intended_handle"].split("@")[0])
     if facts["slip_kind"] == "swap":
-        where = "last two digits" if pos[-1] == n - 1 else "two digits"
-        return f"The {where} look swapped compared with your {{INTENDED_RELATION}}’s number, {{INTENDED_NUMBER}}."
-    return "It is one digit off your {INTENDED_RELATION}’s number, {INTENDED_NUMBER}."
+        where = "last two characters" if pos[-1] == local_len - 1 else "two characters"
+        if "@" not in facts["intended_handle"]:
+            where = where.replace("characters", "digits")
+        return f"The {where} look swapped compared with your {{INTENDED_LABEL}}’s {{HANDLE_WORD}}, {{INTENDED_HANDLE}}."
+    unit = "digit" if "@" not in facts["intended_handle"] else "character"
+    return f"It is one {unit} off your {{INTENDED_LABEL}}’s {{HANDLE_WORD}}, {{INTENDED_HANDLE}}."
 
 
 class OfflineLLM:
@@ -63,30 +76,25 @@ class OfflineLLM:
         text = message.lower()
         wants = any(
             w in text
-            for w in ("wrong", "mistake", "by mistake", "galti", "incorrect", "sent to", "back", "return")
+            for w in ("wrong", "mistake", "galti", "incorrect", "sent to", "money back", "return", "typo", "wrongly")
         )
-        return {"amount_paise": parse_amount_paise(message), "wants_recovery": wants}
+        fraud = any(w in text for w in FRAUD_WORDS)
+        return {"amount_paise": parse_amount_paise(message), "wants_recovery": wants or fraud, "fraud": fraud}
 
     def explain_template(self, facts: dict) -> str:
         return (
-            "Found it: {AMOUNT} to {WRONG_NUMBER} ({WRONG_NAME}) at {TIME}. "
+            "Found it: {AMOUNT} to {WRONG_HANDLE} ({WRONG_NAME}) at {TIME}. "
             + slip_sentence(facts)
             + " Shall I ask them to return it and raise a UPI dispute?"
-        )
-
-    def followup_template(self, facts: dict) -> str:
-        return (
-            "Reminder: {AMOUNT} reached you by mistake on {DATE}. "
-            "It was meant for someone else. Please return it with one tap: {LINK}"
         )
 
     def escalation_template(self, facts: dict) -> str:
         return (
             "To: Beneficiary bank, grievance desk\n"
             "Case: {CASE_ID} · {AMOUNT} · {DATE}, {TIME}\n"
-            "Credited to: {WRONG_NUMBER} ({WRONG_NAME}), meant for {INTENDED_NUMBER}\n"
-            "Recipient contacted: return request and one reminder, no reply yet\n"
-            "UPI dispute: {DISPUTE_REF}, open\n"
+            "Credited to: {WRONG_HANDLE} ({WRONG_NAME}), meant for {INTENDED_HANDLE}\n"
+            "Recipient contacted: a request to return the money and a reminder, no reply yet\n"
+            "UPI dispute: {DISPUTE_REF}\n"
             "Asking: please contact your customer and help reverse the credit."
         )
 
@@ -116,57 +124,38 @@ class BedrockLLM(OfflineLLM):
         base = super().parse(message)
         try:
             raw = self._ask(
-                "Classify a Paytm user's message. Reply with JSON only: "
-                '{"wants_recovery": true|false}. wants_recovery is true when the user says '
-                "they sent money to the wrong person or number.",
+                "Classify a payment-app user's message. Reply with JSON only: "
+                '{"wants_recovery": true|false, "fraud": true|false}. wants_recovery: they sent '
+                "money to the wrong person or number by mistake. fraud: they were tricked, "
+                "scammed, or someone took money without their consent.",
                 message,
             )
-            data = json.loads(raw[raw.find("{") : raw.rfind("}") + 1])
-            base["wants_recovery"] = bool(data.get("wants_recovery", base["wants_recovery"]))
-        except Exception:
+            data = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+            base["wants_recovery"] = bool(data.get("wants_recovery")) or base["wants_recovery"]
+            base["fraud"] = bool(data.get("fraud")) or base["fraud"]
+        except Exception:  # noqa: BLE001
             pass
-        # The amount always comes from code, never from the model.
-        return base
+        return base  # the amount always comes from code, never from the model
 
-    def _placeholder_text(self, system: str, facts: dict, fallback: str) -> str:
-        safe_facts = {
+    def explain_template(self, facts: dict) -> str:
+        fallback = super().explain_template(facts)
+        payload = {
             "slip": facts["slip_kind"],
-            "intended_relation": facts.get("intended_relation", ""),
-            "placeholders": [
-                "{AMOUNT}", "{WRONG_NUMBER}", "{WRONG_NAME}", "{INTENDED_NUMBER}",
-                "{INTENDED_RELATION}", "{TIME}", "{DATE}", "{LINK}", "{DISPUTE_REF}", "{CASE_ID}",
-            ],
+            "placeholders": ["{AMOUNT}", "{WRONG_HANDLE}", "{WRONG_NAME}", "{INTENDED_HANDLE}",
+                             "{INTENDED_LABEL}", "{HANDLE_WORD}", "{TIME}"],
         }
         try:
             text = self._ask(
-                system
-                + " Never write digits. Use only these placeholders for amounts, numbers, "
-                "names, dates and links, exactly as written.",
-                json.dumps(safe_facts),
+                "Write two short, calm sentences for a payment-app user who sent money to the wrong "
+                "recipient: say what was found and why it looks like a slip, then ask whether to request "
+                "the money back and raise a UPI dispute. Never write digits; use only the given "
+                "placeholders, exactly as written.",
+                json.dumps(payload),
             )
-        except Exception:
+        except Exception:  # noqa: BLE001
             return fallback
         return fallback if re.search(r"\d", text) else text
 
-    def explain_template(self, facts: dict) -> str:
-        return self._placeholder_text(
-            "Write two short, calm sentences for a Paytm user who sent money to the wrong "
-            "number: say what was found and why it looks like a slip, then ask whether to "
-            "request the money back and raise a UPI dispute.",
-            facts,
-            super().explain_template(facts),
-        )
-
-    def followup_template(self, facts: dict) -> str:
-        return self._placeholder_text(
-            "Write a polite one-line reminder to a stranger who received money by mistake, "
-            "asking them to return it with the link.",
-            facts,
-            super().followup_template(facts),
-        )
-
 
 def make_llm() -> OfflineLLM:
-    if settings.llm == "bedrock":
-        return BedrockLLM()
-    return OfflineLLM()
+    return BedrockLLM() if settings.llm == "bedrock" else OfflineLLM()

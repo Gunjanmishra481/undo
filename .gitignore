@@ -5,3 +5,4 @@ __pycache__/
 *.db
 .aws-sam/
 .env
+backend/migrations/versions/__pycache__/

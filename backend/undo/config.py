@@ -1,9 +1,4 @@
-"""Settings, read once from environment variables.
-
-Every external dependency sits behind a switch so the same code runs:
-  * fully offline on a laptop (the defaults), and
-  * on AWS with Bedrock, Step Functions and the Paytm sandbox.
-"""
+"""Settings, read once from environment variables."""
 from __future__ import annotations
 
 import os
@@ -14,34 +9,37 @@ def _env(name: str, default: str) -> str:
     return os.environ.get(name, default).strip()
 
 
+def _flag(name: str, default: bool) -> bool:
+    return _env(name, "1" if default else "0").lower() in ("1", "true", "yes", "on")
+
+
 @dataclass(frozen=True)
 class Settings:
-    # Where cases, payments and the audit log live (SQLite file path).
-    db_path: str = field(default_factory=lambda: _env("UNDO_DB_PATH", "undo.db"))
+    # Postgres in production, e.g. postgresql+psycopg://user:pass@host:5432/undo
+    database_url: str = field(default_factory=lambda: _env("UNDO_DATABASE_URL", "sqlite:///undo.db"))
 
     # "offline" uses rules and templates; "bedrock" calls Amazon Bedrock.
     llm: str = field(default_factory=lambda: _env("UNDO_LLM", "offline"))
     bedrock_model_id: str = field(default_factory=lambda: _env("UNDO_BEDROCK_MODEL_ID", ""))
     aws_region: str = field(default_factory=lambda: _env("AWS_REGION", "ap-south-1"))
 
-    # "local" runs timers in-process; "stepfunctions" hands the case to AWS Step Functions.
-    workflow: str = field(default_factory=lambda: _env("UNDO_WORKFLOW", "local"))
-    state_machine_arn: str = field(default_factory=lambda: _env("UNDO_STATE_MACHINE_ARN", ""))
-    internal_secret: str = field(default_factory=lambda: _env("UNDO_INTERNAL_SECRET", "dev-secret"))
+    # How long to wait for the recipient before the first follow-up (production: about a day).
+    followup_seconds: int = field(default_factory=lambda: int(_env("UNDO_FOLLOWUP_SECONDS", "86400")))
+    # How far back to look for the wrong payment.
+    lookback_days: int = field(default_factory=lambda: int(_env("UNDO_LOOKBACK_DAYS", "7")))
 
-    # "stub" fakes the payment link; "paytm" calls the Paytm Payment Gateway sandbox.
-    payments: str = field(default_factory=lambda: _env("UNDO_PAYMENTS", "stub"))
-    paytm_mid: str = field(default_factory=lambda: _env("PAYTM_MID", ""))
-    paytm_merchant_key: str = field(default_factory=lambda: _env("PAYTM_MERCHANT_KEY", ""))
-    paytm_base_url: str = field(
-        default_factory=lambda: _env("PAYTM_BASE_URL", "https://securestage.paytmpayments.com")
-    )
+    # Run the timer and webhook worker inside the API process (fine for one instance).
+    inline_worker: bool = field(default_factory=lambda: _flag("UNDO_INLINE_WORKER", True))
+    worker_interval: float = field(default_factory=lambda: float(_env("UNDO_WORKER_INTERVAL", "1.0")))
 
-    # Demo timing: the "Day 2" follow-up fires after this many seconds.
-    followup_seconds: int = field(default_factory=lambda: int(_env("UNDO_FOLLOWUP_SECONDS", "60")))
+    # Sandbox partner and demo endpoints. Never enable in production.
+    sandbox: bool = field(default_factory=lambda: _flag("UNDO_SANDBOX", False))
 
-    # Public URL of the web app, used to build the recipient's link.
-    public_url: str = field(default_factory=lambda: _env("UNDO_PUBLIC_URL", "http://localhost:5173"))
+    # Lifetime the API accepts for partner-issued user tokens.
+    max_user_token_seconds: int = field(default_factory=lambda: int(_env("UNDO_MAX_USER_TOKEN_SECONDS", "3600")))
+
+    # Allowed browser origins for the web app (comma-separated). "*" only for development.
+    cors_origins: str = field(default_factory=lambda: _env("UNDO_CORS_ORIGINS", "*"))
 
 
 settings = Settings()
