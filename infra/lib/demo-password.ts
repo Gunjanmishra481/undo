@@ -11,9 +11,10 @@ export function expectedHash(password: string): string {
 /**
  * CloudFront Function that puts one shared password in front of the site.
  *
- * Four kinds of request pass without it:
- * - Bearer tokens: the app's own Authorization header replaces the browser's Basic one, so signed-in
- *   calls could never carry the password. The API checks these tokens itself.
+ * Three kinds of request pass without it:
+ * - Bearer tokens on /v1/me/ and /v1/ops/: the app's own Authorization header replaces the browser's
+ *   Basic one, so signed-in calls can't carry the password. The API checks these tokens itself.
+ *   Nowhere else: a made-up token must not reach /sandbox/*, which issues real tokens.
  * - /sandbox/partner/: the worker's calls, HMAC-signed and checked by the API.
  * - The PWA files: browsers fetch the manifest without credentials, so a 401 here blocks install.
  */
@@ -26,7 +27,7 @@ var OPEN = ['/manifest.webmanifest', '/sw.js', '/undo-logo.svg', '/icon-192.png'
 function handler(event) {
   var request = event.request;
   var header = request.headers.authorization ? request.headers.authorization.value : '';
-  if (header.indexOf('Bearer ') === 0) return request;
+  if (header.indexOf('Bearer ') === 0 && (request.uri.indexOf('/v1/me/') === 0 || request.uri.indexOf('/v1/ops/') === 0)) return request;
   if (request.uri.indexOf('/sandbox/partner/') === 0) return request;
   if (OPEN.indexOf(request.uri) !== -1) return request;
   if (header && crypto.createHash('sha256').update(header).digest('hex') === EXPECTED) return request;

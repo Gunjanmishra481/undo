@@ -113,9 +113,14 @@ describe('demo password function', () => {
     expect(hit(uri, basic('s3cret')).uri).toBe(uri)
   })
 
-  test('signed-in calls pass, because their Bearer token replaces the Basic header', () => {
-    expect(hit('/v1/me/cases', 'Bearer abc').uri).toBe('/v1/me/cases')
+  test.each(['/v1/me/cases', '/v1/ops/cases'])('signed-in calls to %s pass: their Bearer token replaces the Basic header', (uri) => {
+    expect(hit(uri, 'Bearer abc').uri).toBe(uri)
   })
+
+  test.each(['/', '/demo', '/ops', '/sandbox/session', '/sandbox/ops-session', '/sandbox/recipient/CR1', '/v1/cases', '/v1/events', '/v1/mex', '/v1/opsx/cases'])(
+    'a made-up Bearer token does not open %s',
+    (uri) => expect(hit(uri, 'Bearer x').statusCode).toBe(401),
+  )
 
   test.each(['/manifest.webmanifest', '/sw.js', '/icon-192.png', '/icon-512.png', '/sandbox/partner/undo/v1/notifications'])(
     '%s stays open',
