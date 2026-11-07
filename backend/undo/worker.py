@@ -2,6 +2,7 @@
 
 Run one of these alongside the API when the API runs with UNDO_INLINE_WORKER=0
 (several API instances, one worker). Postgres row locks make a second worker safe too.
+With the sandbox partner, set UNDO_SANDBOX_URL: the sandbox bank lives in the API process.
 
   python -m undo.worker
 """

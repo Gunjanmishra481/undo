@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from .engine import Engine, backoff
 from .models import Partner, Timer, WebhookDelivery, utcnow
+from .partner_secrets import AwsSecretStore, DbSecretStore
 from .partners.base import PartnerAdapter
 from .partners.http import HttpPartnerAdapter
 from .partners.sandbox import SandboxBank
@@ -23,21 +24,26 @@ MAX_WEBHOOK_ATTEMPTS = 10
 
 
 class AdapterRegistry:
-    def __init__(self, bank: SandboxBank | None = None, http_client: httpx.Client | None = None) -> None:
+    def __init__(self, store: DbSecretStore | AwsSecretStore, bank: SandboxBank | None = None,
+                 http_client: httpx.Client | None = None, sandbox_url: str = "") -> None:
+        self.store = store
         self.bank = bank
         self.http_client = http_client
+        self.sandbox_url = sandbox_url
         self._cache: dict[str, PartnerAdapter] = {}
 
     def get(self, partner: Partner) -> PartnerAdapter:
-        if partner.adapter == "sandbox":
-            if self.bank is None:
-                raise RuntimeError("This partner uses the sandbox, but the sandbox is disabled (UNDO_SANDBOX=0)")
+        sandbox = partner.adapter == "sandbox"
+        if sandbox and self.bank is not None:
             return self.bank
+        if sandbox and not self.sandbox_url:
+            raise RuntimeError("This partner uses the sandbox, but the sandbox is disabled (UNDO_SANDBOX=0)")
         cached = self._cache.get(partner.id)
         if cached is None:
-            if not partner.adapter_base_url:
+            base_url = self.sandbox_url if sandbox else partner.adapter_base_url
+            if not base_url:
                 raise RuntimeError(f"Partner {partner.id} has no adapter_base_url")
-            cached = HttpPartnerAdapter(partner.adapter_base_url, partner.adapter_secret, self.http_client)
+            cached = HttpPartnerAdapter(base_url, self.store.get(partner).adapter_secret, self.http_client)
             self._cache[partner.id] = cached
         return cached
 
@@ -45,8 +51,10 @@ class AdapterRegistry:
 class WebhookSender:
     """Delivers the outbox to partners, signed with each partner's webhook secret."""
 
-    def __init__(self, sessions: sessionmaker[Session], client: httpx.Client | None = None) -> None:
+    def __init__(self, sessions: sessionmaker[Session], store: DbSecretStore | AwsSecretStore,
+                 client: httpx.Client | None = None) -> None:
         self.sessions = sessions
+        self.store = store
         self.http = client or httpx.Client(timeout=10)
 
     def deliver_due(self, limit: int = 20) -> int:
@@ -75,7 +83,7 @@ class WebhookSender:
                 separators=(",", ":"),
             ).encode()
             headers = {"Content-Type": "application/json", "X-Undo-Event": d.event_type, "X-Undo-Delivery": d.id,
-                       **signed_headers(partner.webhook_secret, body)}
+                       **signed_headers(self.store.get(partner).webhook_secret, body)}
             try:
                 resp = self.http.post(partner.webhook_url, content=body, headers=headers)
                 ok = 200 <= resp.status_code < 300

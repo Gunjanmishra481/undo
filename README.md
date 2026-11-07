@@ -68,7 +68,10 @@ partner app ──(signed user token)──▶ Undo web app ──▶ Undo API �
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `UNDO_DATABASE_URL` | `sqlite:///undo.db` | Production: `postgresql+psycopg://user:pass@host:5432/undo` |
+| `UNDO_DB_HOST` / `_PORT` / `_NAME` / `_USER` / `_PASSWORD` | | Used when `UNDO_DATABASE_URL` is empty: builds a Postgres URL with TLS required. ECS injects these from the RDS secret. |
 | `UNDO_SANDBOX` | `0` | `1` enables the simulated payment app and `/sandbox/*` routes. **Never in production.** |
+| `UNDO_SANDBOX_URL` | | For a separate worker on a sandbox deployment: the API's `/sandbox/partner` URL. The sandbox bank lives in the API process, so the worker runs with `UNDO_SANDBOX=0` and calls it over signed HTTP. |
+| `UNDO_SECRET_STORE` / `UNDO_SECRET_PREFIX` | `db` / `undo/partner/` | `aws` keeps each partner's secrets in Secrets Manager, one secret per partner, and none on the partner row. `python -m undo.admin migrate-secrets` moves existing ones. |
 | `UNDO_LLM` / `UNDO_BEDROCK_MODEL_ID` | `offline` | `bedrock` to use Amazon Bedrock |
 | `UNDO_FOLLOWUP_SECONDS` | `86400` | Wait before the reminder and escalation offer |
 | `UNDO_ESCALATION_WAIT_SECONDS` | `604800` | Wait for the recipient's bank before offering the Ombudsman complaint and legal notice |
@@ -94,13 +97,46 @@ This prints the partner's ID and secrets once. The partner then implements `docs
 cd backend && python -m pytest -q
 ```
 
-61 tests: units, every case flow, the ops console (staff roles, retries, closing, fraud reports, webhook redelivery), tenancy, tokens, signatures, idempotency, partner outages and retries, stuck-timer recovery, signed webhooks, and the HTTP partner contract end to end. They run on SQLite, and on Postgres too if one is reachable at `UNDO_TEST_PG`.
+48 tests on SQLite, 81 with Postgres: units, every case flow, the ops console (staff roles, retries, closing, fraud reports, webhook redelivery), tenancy, tokens, signatures, idempotency, partner outages and retries, stuck-timer recovery, signed webhooks, partner secrets in Secrets Manager, a separate worker on the sandbox, and the HTTP partner contract end to end. They run on SQLite, and on Postgres too if one is reachable at `UNDO_TEST_PG`:
+
+```bash
+docker run -d --name undo-test-pg -e POSTGRES_USER=undo -e POSTGRES_PASSWORD=undo -p 127.0.0.1:55432:5432 postgres:17-alpine
+UNDO_TEST_PG='postgresql+psycopg://undo:undo@127.0.0.1:55432/postgres?sslmode=disable' python -m pytest -q
+```
+
+The URL must keep its `?query`: the tests swap the database name by matching `/postgres?`.
 
 ## Container
 
-`Dockerfile` builds one image: the web app plus the API on port 8080. It applies migrations at start. Pass `worker` as the command to run the background worker.
+`Dockerfile` builds one image: the web app plus the API on port 8080. With no command it applies migrations and starts the API. `worker` starts the background worker. Any other command runs as given, for example `python -m undo.admin list-partners`.
+
+## Deploy to AWS
+
+`infra/` is an AWS CDK app (TypeScript) with one stack in Mumbai: CloudFront for HTTPS, a load balancer, one small Fargate task each for the API and the worker, RDS Postgres, Secrets Manager, eight CloudWatch alarms and a monthly budget alert. There is no NAT gateway. It costs about $73 a month, or $0.10 an hour, before tax.
+
+This stack runs the sandbox (`UNDO_SANDBOX=1`), so it must only ever hold synthetic data. A real partner needs a separate deployment with the sandbox off.
+
+You need Docker running and AWS credentials (`aws login`).
+
+```bash
+cd infra
+npm install
+echo '{"alertEmail": "you@example.com"}' > cdk.context.json   # gitignored: alarms and the budget alert go here
+npm test                # no AWS needed
+npm run bootstrap       # once per account and region
+npm run deploy          # prints SiteUrl; confirm the AWS email to receive alarms
+npm run destroy         # deletes everything, including the database, with no final snapshot
+```
+
+The site asks for a shared password: the user is `undo`, and the password is in `infra/.demo-password` (gitignored, made on first synth). The PWA files, signed-in API calls and the worker's signed sandbox calls don't need it.
+
+The sandbox bank is held in the API's memory. A redeploy or restart empties it while cases stay in Postgres, so start a fresh demo case afterwards.
+
+The budget alert covers the whole AWS account and only sends an email. It doesn't stop any spending. At this stack's cost, a $20 limit is reached around day 8.
+
+To run an admin command, start a one-off ECS task from the API task definition with the command as an override, for example `python -m undo.admin list-partners`.
 
 ## What's next
 
-- AWS production stack: RDS Postgres, ECS for the API and the worker, Secrets Manager, alarms, the Mumbai region.
+- Deploy the AWS stack and test PWA install behind the shared password.
 - Data retention: purge closed cases after the partner's retention period.

@@ -1,5 +1,5 @@
 # One image: the built web app served by the API on port 8080.
-# Run "worker" as the command for the background worker.
+# Run "worker" as the command for the background worker, or any other command as a one-off.
 
 FROM node:22-slim AS web
 WORKDIR /web

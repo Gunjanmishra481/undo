@@ -33,6 +33,7 @@ from .models import IdempotencyKey, Partner, Timer, utcnow
 from .partners.base import PartnerError
 from .partners.sandbox import SandboxBank, sandbox_partner_router
 from .ops import Forbidden, OpsService
+from .partner_secrets import AwsSecretStore, DbSecretStore, PartnerSecrets, make_secret_store
 from .runtime import AdapterRegistry, WebhookSender, Worker
 
 log = logging.getLogger("undo.app")
@@ -85,6 +86,7 @@ class Services:
     worker: Worker
     bank: SandboxBank | None
     ops: OpsService
+    store: DbSecretStore | AwsSecretStore
 
 
 def build_services(cfg: Settings, http_client=None, schema: bool = True) -> Services:
@@ -93,11 +95,12 @@ def build_services(cfg: Settings, http_client=None, schema: bool = True) -> Serv
         create_schema(db)  # no-op on tables that exist; production runs Alembic first
     sessions = session_factory(db)
     bank = SandboxBank() if cfg.sandbox else None
-    engine = Engine(sessions, make_llm(), AdapterRegistry(bank, http_client), cfg)
-    sender = WebhookSender(sessions, http_client)
+    store = make_secret_store(cfg)
+    engine = Engine(sessions, make_llm(), AdapterRegistry(store, bank, http_client, cfg.sandbox_url), cfg)
+    sender = WebhookSender(sessions, store, http_client)
     worker = Worker(engine, sender, cfg.worker_interval)
     if bank:
-        ensure_sandbox_partner(engine)
+        ensure_sandbox_partner(engine, store)
 
         def sink(event_id: str, event_type: str, data: dict) -> None:
             with engine.sessions() as s:
@@ -105,24 +108,24 @@ def build_services(cfg: Settings, http_client=None, schema: bool = True) -> Serv
             engine.handle_partner_event(partner, event_id, event_type, data)
 
         bank.event_sink = sink
-    return Services(cfg, engine, worker, bank, OpsService(engine, sender))
+    return Services(cfg, engine, worker, bank, OpsService(engine, sender), store)
 
 
-def ensure_sandbox_partner(engine: Engine) -> Partner:
+def ensure_sandbox_partner(engine: Engine, store: DbSecretStore | AwsSecretStore) -> Partner:
     with engine.sessions.begin() as s:
         p = s.get(Partner, SANDBOX_PARTNER_ID)
         if not p:
             _, prefix, hashed = security.new_api_key()
             p = Partner(id=SANDBOX_PARTNER_ID, name="Sandbox payment app", api_key_prefix=prefix, api_key_hash=hashed,
-                        user_token_secret=security.new_secret(), webhook_secret=security.new_secret(),
-                        adapter="sandbox", adapter_secret=security.new_secret())
+                        adapter="sandbox")
+            store.put(p, PartnerSecrets.new())
             s.add(p)
         return p
 
 
 def create_app(services: Services | None = None) -> FastAPI:
     svc = services or build_services(default_settings)
-    cfg, engine = svc.settings, svc.engine
+    cfg, engine, store = svc.settings, svc.engine, svc.store
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -180,7 +183,7 @@ def create_app(services: Services | None = None) -> FastAPI:
                 p = s.get(Partner, partner_id)
             if not p or p.status != "active":
                 raise security.TokenError("Unknown partner")
-            user = security.verify_user_token(token, p.user_token_secret, p.id, cfg.max_user_token_seconds)
+            user = security.verify_user_token(token, store.get(p).user_token_secret, p.id, cfg.max_user_token_seconds)
         except security.TokenError as e:
             raise HTTPException(401, f"Invalid user token: {e}")
         return UserCtx(p, user)
@@ -201,7 +204,7 @@ def create_app(services: Services | None = None) -> FastAPI:
                 p = s.get(Partner, partner_id)
             if not p or p.status != "active":
                 raise security.TokenError("Unknown partner")
-            staff, role = security.verify_staff_token(token, p.user_token_secret, p.id, cfg.max_user_token_seconds * 12)
+            staff, role = security.verify_staff_token(token, store.get(p).user_token_secret, p.id, cfg.max_user_token_seconds * 12)
         except security.TokenError as e:
             raise HTTPException(401, f"Invalid staff token: {e}")
         return StaffCtx(p, staff, role)
@@ -325,7 +328,7 @@ def create_app(services: Services | None = None) -> FastAPI:
     async def partner_event(request: Request, partner: Partner = Depends(partner_from_key),
                             x_undo_timestamp: str | None = Header(None), x_undo_signature: str | None = Header(None)):
         raw = await request.body()
-        if not security.verify_signature(partner.adapter_secret, x_undo_timestamp, x_undo_signature, raw):
+        if not security.verify_signature(store.get(partner).adapter_secret, x_undo_timestamp, x_undo_signature, raw):
             raise HTTPException(401, "Bad signature")
         evt = PartnerEventIn.model_validate_json(raw)
         return {"result": engine.handle_partner_event(partner, evt.id, evt.type, evt.data)}
@@ -345,14 +348,14 @@ def create_app(services: Services | None = None) -> FastAPI:
             p = sandbox_partner()
             if body.reset:
                 bank.reset_user(body.user)
-            return {"token": security.issue_user_token(p.id, p.user_token_secret, body.user, ttl=3600),
+            return {"token": security.issue_user_token(p.id, store.get(p).user_token_secret, body.user, ttl=3600),
                     "user": body.user, "partner": p.name}
 
         @app.post("/sandbox/ops-session")
         def sandbox_ops_session(body: SandboxOpsSessionIn):
             """Stands in for the partner's SSO: signs a support agent into the ops console."""
             p = sandbox_partner()
-            return {"token": security.issue_staff_token(p.id, p.user_token_secret, body.staff, body.role, ttl=8 * 3600),
+            return {"token": security.issue_staff_token(p.id, store.get(p).user_token_secret, body.staff, body.role, ttl=8 * 3600),
                     "staff": body.staff, "role": body.role, "partner": p.name}
 
         @app.get("/sandbox/recipient/{request_id}")
@@ -389,12 +392,7 @@ def create_app(services: Services | None = None) -> FastAPI:
         def sandbox_notifications(user: str):
             return bank.notifications.get(user, [])
 
-        @app.get("/sandbox/partner-secrets")
-        def sandbox_secrets():
-            p = sandbox_partner()
-            return {"partner_id": p.id, "adapter_secret": p.adapter_secret, "webhook_secret": p.webhook_secret}
-
-        app.include_router(sandbox_partner_router(bank, ensure_sandbox_partner(engine).adapter_secret),
+        app.include_router(sandbox_partner_router(bank, store.get(ensure_sandbox_partner(engine, store)).adapter_secret),
                            prefix="/sandbox/partner")
 
     # ---------------- the web app ----------------
