@@ -61,15 +61,16 @@ class Partner(Base):
     api_key_prefix: Mapped[str] = mapped_column(String(16), index=True)
     api_key_hash: Mapped[str] = mapped_column(String(128))
     # Partner signs user tokens (HS256) with this secret.
-    user_token_secret: Mapped[str] = mapped_column(String(128))
+    # The three secrets stay empty when they live in Secrets Manager (see partner_secrets.py).
+    user_token_secret: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # Undo -> partner webhooks.
     webhook_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    webhook_secret: Mapped[str] = mapped_column(String(128))
+    webhook_secret: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # How Undo calls the partner's payment system: "sandbox" or "http".
     adapter: Mapped[str] = mapped_column(String(16), default="sandbox")
     adapter_base_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     # Shared secret for Undo <-> partner API calls and partner -> Undo events.
-    adapter_secret: Mapped[str] = mapped_column(String(128))
+    adapter_secret: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(TZDateTime(), default=utcnow)
 
 

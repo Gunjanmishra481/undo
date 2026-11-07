@@ -8,7 +8,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
+from undo import app as app_module
 from undo import security
+from undo.config import Settings
 from undo.models import AuditEvent, Partner, Timer, WebhookDelivery, utcnow
 from undo.partners.base import PartnerError
 from undo.partners.sandbox import sandbox_partner_router
@@ -244,6 +246,31 @@ def test_partner_outage_is_retried(client, services):
     case = client.get(f"/v1/me/cases/{case['id']}", headers=h).json()
     assert case["state"] == "return_requested"
     assert len(services.bank.collects) == 1  # sent exactly once
+
+
+def test_separate_worker_reaches_the_sandbox_over_http(client, services, captured, db_url):
+    """The sandbox bank lives in the API process; a separate worker must act on that same bank."""
+    captured.forward = client
+    cfg = Settings(database_url=db_url, sandbox=False, sandbox_url="https://partner.test/sandbox/partner",
+                   inline_worker=False)
+    http = httpx.Client(transport=httpx.MockTransport(captured.handler))
+    worker = app_module.build_services(cfg, http_client=http, schema=False).worker
+
+    h = login(client)
+    case = open_case(client, h)["case"]
+    case = client.post(f"/v1/me/proposals/{proposal(case, 'recover')['id']}/approve", headers=h).json()
+    with services.engine.sessions.begin() as s:
+        s.execute(update(Timer).where(Timer.kind == "followup").values(due_at=utcnow()))
+    worker.tick()
+
+    case = client.get(f"/v1/me/cases/{case['id']}", headers=h).json()
+    assert case["state"] == "awaiting_escalation_approval" and case["reminders"] == 1
+    assert services.bank.collects[case["collect_request_id"]].reminders == 1
+    assert services.bank.notifications["priya"][-1]["title"] == "Your OK is needed"
+
+
+def test_partner_secrets_are_not_served(client):
+    assert "adapter_secret" not in client.get("/sandbox/partner-secrets").text
 
 
 def test_stuck_timers_are_recovered(client, services):

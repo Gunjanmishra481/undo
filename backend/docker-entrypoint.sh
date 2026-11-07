@@ -1,8 +1,16 @@
 #!/bin/sh
-# Apply database migrations, then start the given process (API by default).
+# No command: apply migrations, then start the API. "worker": start the worker (it retries
+# until the API has migrated). Anything else runs as given, e.g. python -m undo.admin list-partners.
 set -e
-alembic upgrade head
-if [ "$1" = "worker" ]; then
-  exec python -m undo.worker
-fi
-exec uvicorn undo.app:app --host 0.0.0.0 --port "${PORT:-8080}" --proxy-headers
+case "${1:-api}" in
+  api)
+    alembic upgrade head
+    exec uvicorn undo.app:app --host 0.0.0.0 --port "${PORT:-8080}" --proxy-headers
+    ;;
+  worker)
+    exec python -m undo.worker
+    ;;
+  *)
+    exec "$@"
+    ;;
+esac

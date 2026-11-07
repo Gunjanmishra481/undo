@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from urllib.parse import quote
 
 
 def _env(name: str, default: str) -> str:
@@ -13,10 +14,20 @@ def _flag(name: str, default: bool) -> bool:
     return _env(name, "1" if default else "0").lower() in ("1", "true", "yes", "on")
 
 
+def _database_url() -> str:
+    """UNDO_DATABASE_URL, or a URL built from the UNDO_DB_* parts ECS injects from the RDS secret."""
+    url, host = _env("UNDO_DATABASE_URL", ""), _env("UNDO_DB_HOST", "")
+    if url or not host:
+        return url or "sqlite:///undo.db"
+    user, password = quote(_env("UNDO_DB_USER", ""), safe=""), quote(_env("UNDO_DB_PASSWORD", ""), safe="")
+    port, name = _env("UNDO_DB_PORT", "5432"), _env("UNDO_DB_NAME", "undo")
+    return f"postgresql+psycopg://{user}:{password}@{host}:{port}/{name}?sslmode=require"
+
+
 @dataclass(frozen=True)
 class Settings:
     # Postgres in production, e.g. postgresql+psycopg://user:pass@host:5432/undo
-    database_url: str = field(default_factory=lambda: _env("UNDO_DATABASE_URL", "sqlite:///undo.db"))
+    database_url: str = field(default_factory=_database_url)
 
     # "offline" uses rules and templates; "bedrock" calls Amazon Bedrock.
     llm: str = field(default_factory=lambda: _env("UNDO_LLM", "offline"))
@@ -36,6 +47,13 @@ class Settings:
 
     # Sandbox partner and demo endpoints. Never enable in production.
     sandbox: bool = field(default_factory=lambda: _flag("UNDO_SANDBOX", False))
+    # The sandbox bank lives in the API process. A separate worker reaches it here, e.g.
+    # https://undo.example/sandbox/partner, and runs with UNDO_SANDBOX=0.
+    sandbox_url: str = field(default_factory=lambda: _env("UNDO_SANDBOX_URL", ""))
+
+    # Where partner secrets live: "db" (partner row) or "aws" (Secrets Manager, one secret per partner).
+    secret_store: str = field(default_factory=lambda: _env("UNDO_SECRET_STORE", "db"))
+    secret_prefix: str = field(default_factory=lambda: _env("UNDO_SECRET_PREFIX", "undo/partner/"))
 
     # Lifetime the API accepts for partner-issued user tokens.
     max_user_token_seconds: int = field(default_factory=lambda: int(_env("UNDO_MAX_USER_TOKEN_SECONDS", "3600")))

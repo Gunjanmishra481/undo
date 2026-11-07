@@ -1,3 +1,6 @@
+.git
+**/.venv
+**/.ruff_cache
 **/node_modules
 **/dist
 **/__pycache__
