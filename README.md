@@ -94,7 +94,14 @@ This prints the partner's ID and secrets once. The partner then implements `docs
 cd backend && python -m pytest -q
 ```
 
-61 tests: units, every case flow, the ops console (staff roles, retries, closing, fraud reports, webhook redelivery), tenancy, tokens, signatures, idempotency, partner outages and retries, stuck-timer recovery, signed webhooks, and the HTTP partner contract end to end. They run on SQLite, and on Postgres too if one is reachable at `UNDO_TEST_PG`.
+41 tests on SQLite, 70 with Postgres: units, every case flow, the ops console (staff roles, retries, closing, fraud reports, webhook redelivery), tenancy, tokens, signatures, idempotency, partner outages and retries, stuck-timer recovery, signed webhooks, and the HTTP partner contract end to end. They run on SQLite, and on Postgres too if one is reachable at `UNDO_TEST_PG`:
+
+```bash
+docker run -d --name undo-test-pg -e POSTGRES_USER=undo -e POSTGRES_PASSWORD=undo -p 127.0.0.1:55432:5432 postgres:17-alpine
+UNDO_TEST_PG='postgresql+psycopg://undo:undo@127.0.0.1:55432/postgres?sslmode=disable' python -m pytest -q
+```
+
+The URL must keep its `?query`: the tests swap the database name by matching `/postgres?`.
 
 ## Container
 
