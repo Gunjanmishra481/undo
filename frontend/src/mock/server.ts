@@ -285,6 +285,10 @@ function route(method: string, path: string, body: Record<string, unknown>): unk
     if (body.reset !== false) reset()
     return { token: 'preview', user: 'priya', partner: 'Sandbox payment app' }
   }
+  if (method === 'POST' && path === '/sandbox/reset') {
+    reset()
+    return { ok: true }
+  }
   if (path === '/v1/me/payments') {
     const labels = Object.fromEntries(PAYEES.map((p) => [p.handle, p.label || title(p.name)]))
     return [...payments].sort((a, b) => b.paid_at.getTime() - a.paid_at.getTime()).slice(0, 10).map((p) => ({

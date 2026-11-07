@@ -351,6 +351,13 @@ def create_app(services: Services | None = None) -> FastAPI:
             return {"token": security.issue_user_token(p.id, store.get(p).user_token_secret, body.user, ttl=3600),
                     "user": body.user, "partner": p.name}
 
+        @app.post("/sandbox/reset")
+        def sandbox_reset(body: SandboxSessionIn):
+            """The demo's Reset button. Separate from /sandbox/session, which runs on every page load."""
+            engine.reset_sandbox_user(sandbox_partner(), body.user)
+            bank.reset_user(body.user)
+            return {"ok": True}
+
         @app.post("/sandbox/ops-session")
         def sandbox_ops_session(body: SandboxOpsSessionIn):
             """Stands in for the partner's SSO: signs a support agent into the ops console."""

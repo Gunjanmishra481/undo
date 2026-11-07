@@ -153,12 +153,14 @@ export const api = {
     return res.blob()
   },
   // sandbox only
-  sandboxSession: (user = 'priya', reset = true) =>
+  sandboxSession: (user = 'priya') =>
     call<{ token: string; user: string; partner: string }>(
       '/sandbox/session',
-      { ...post, body: JSON.stringify({ user, reset }) },
+      { ...post, body: JSON.stringify({ user, reset: false }) },
       false,
     ),
+  sandboxReset: (user = 'priya') =>
+    call<{ ok: boolean }>('/sandbox/reset', { ...post, body: JSON.stringify({ user }) }, false),
   recipient: (requestId: string) => call<CollectView>(`/sandbox/recipient/${requestId}`, undefined, false),
   recipientAct: (requestId: string, action: 'pay' | 'decline') =>
     call<CollectView>(`/sandbox/recipient/${requestId}/${action}`, post, false),

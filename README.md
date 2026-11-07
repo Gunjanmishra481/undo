@@ -97,7 +97,7 @@ This prints the partner's ID and secrets once. The partner then implements `docs
 cd backend && python -m pytest -q
 ```
 
-48 tests on SQLite, 81 with Postgres: units, every case flow, the ops console (staff roles, retries, closing, fraud reports, webhook redelivery), tenancy, tokens, signatures, idempotency, partner outages and retries, stuck-timer recovery, signed webhooks, partner secrets in Secrets Manager, a separate worker on the sandbox, and the HTTP partner contract end to end. They run on SQLite, and on Postgres too if one is reachable at `UNDO_TEST_PG`:
+50 tests on SQLite, 85 with Postgres: units, every case flow, the ops console (staff roles, retries, closing, fraud reports, webhook redelivery), tenancy, tokens, signatures, idempotency, partner outages and retries, stuck-timer recovery, signed webhooks, partner secrets in Secrets Manager, a separate worker on the sandbox, and the HTTP partner contract end to end. They run on SQLite, and on Postgres too if one is reachable at `UNDO_TEST_PG`:
 
 ```bash
 docker run -d --name undo-test-pg -e POSTGRES_USER=undo -e POSTGRES_PASSWORD=undo -p 127.0.0.1:55432:5432 postgres:17-alpine
@@ -130,7 +130,7 @@ npm run destroy         # deletes everything, including the database, with no fi
 
 The site asks for a shared password: the user is `undo`, and the password is in `infra/.demo-password` (gitignored, made on first synth). The PWA files, signed-in API calls and the worker's signed sandbox calls don't need it.
 
-The sandbox bank is held in the API's memory. A redeploy or restart empties it while cases stay in Postgres, so start a fresh demo case afterwards.
+The sandbox bank is held in the API's memory. A redeploy or restart empties it while cases stay in Postgres, so press **Reset demo** on `/demo` afterwards. Reset cancels Priya's open cases and files all of Priya's cases under `priya (reset)`: the app starts empty, and the ops console and audit log keep them.
 
 The budget alert covers the whole AWS account and only sends an email. It doesn't stop any spending. At this stack's cost, a $20 limit is reached around day 8.
 

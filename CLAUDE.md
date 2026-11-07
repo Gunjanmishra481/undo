@@ -56,7 +56,7 @@ Proposal kinds: `recover`, `escalate`, `documents`. Timers: `execute:<kind>`, `f
 ```bash
 # backend (Windows Git Bash: source .venv/Scripts/activate)
 cd backend && python -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
-python -m pytest -q                        # 48 tests; 81 with Postgres, if UNDO_TEST_PG is reachable (see README)
+python -m pytest -q                        # 50 tests; 85 with Postgres, if UNDO_TEST_PG is reachable (see README)
 UNDO_SANDBOX=1 UNDO_FOLLOWUP_SECONDS=60 python -m uvicorn undo.app:app --port 8000
 alembic upgrade head                       # production schema; dev/tests create tables directly
 python -m undo.admin create-partner ...    # see README

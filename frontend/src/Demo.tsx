@@ -34,9 +34,9 @@ export default function Demo() {
   const [now, setNow] = useState(Date.now())
   const [msg, setMsg] = useState('')
 
-  async function start(reset: boolean) {
+  async function start() {
     setReady(false)
-    const s = await api.sandboxSession('priya', reset)
+    const s = await api.sandboxSession('priya')
     setToken(s.token)
     setUser(s.user)
     setC(null)
@@ -49,7 +49,7 @@ export default function Demo() {
       .then((h) => {
         setHealth(h)
         if (!h.sandbox) setMsg('This server is not running the sandbox (UNDO_SANDBOX=1), so the demo is unavailable.')
-        else return start(true)
+        else return start()
       })
       .catch(() => setMsg('API not reachable.'))
     const t = setInterval(() => setNow(Date.now()), 250)
@@ -103,7 +103,7 @@ export default function Demo() {
                 {c.state === 'escalated' ? 'Fire bank follow-up now' : 'Fire follow-up now'}
               </button>
             )}
-            <button className="btn btn-quiet" onClick={() => start(true)}>
+            <button className="btn btn-quiet" onClick={() => api.sandboxReset('priya').then(start)}>
               Reset demo
             </button>
           </div>

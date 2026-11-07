@@ -190,6 +190,19 @@ class Engine:
                 for c in s.execute(q).scalars()
             ]
 
+    def reset_sandbox_user(self, partner: Partner, external_user: str) -> None:
+        """Demo reset: closes the user's open cases and files all their cases under an archive user,
+        so the app starts empty. Nothing is deleted: the audit log and the ops console keep them."""
+        with self.sessions.begin() as s:
+            user = self.get_user(s, partner, external_user)
+            archive = self.get_user(s, partner, f"{external_user} (reset)")
+            for case_id in s.execute(select(Case.id).where(Case.user_id == user.id)).scalars().all():
+                case = self._lock_case(s, case_id)
+                if case.state in OPEN:
+                    self._audit(s, case, "system", "demo_reset", "Closed by a demo reset.")
+                    self._close(s, case, "cancelled", "demo_reset")
+                case.user_id = archive.id
+
     def recent_payments(self, partner: Partner, external_user: str, limit: int = 10) -> list[dict]:
         adapter = self._adapter(partner)
         since = datetime.now(timezone.utc) - timedelta(days=self.settings.lookback_days)

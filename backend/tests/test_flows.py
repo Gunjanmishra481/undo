@@ -269,6 +269,35 @@ def test_separate_worker_reaches_the_sandbox_over_http(client, services, capture
     assert services.bank.notifications["priya"][-1]["title"] == "Your OK is needed"
 
 
+def test_demo_reset_starts_clean_and_deletes_nothing(client, services):
+    h = login(client)
+    old = open_case(client, h)["case"]
+    old = client.post(f"/v1/me/proposals/{proposal(old, 'recover')['id']}/approve", headers=h).json()
+    assert client.post("/sandbox/reset", json={"user": "priya"}).status_code == 200
+
+    h = login(client)
+    assert client.get("/v1/me/cases", headers=h).json() == []
+    assert services.bank.notifications.get("priya", []) == []
+    fresh = open_case(client, h)
+    assert fresh["outcome"] == "slip" and fresh["case"]["id"] != old["id"]
+
+    with services.engine.sessions() as s:
+        partner = s.get(Partner, "ptn_sandbox")
+        pending = s.execute(select(Timer).where(Timer.case_id == old["id"], Timer.status == "pending")).scalars().all()
+    assert pending == []
+    kept = services.engine.get_case(partner, old["id"])  # still there for the ops console
+    assert kept["state"] == "cancelled"
+    assert [e["kind"] for e in kept["events"]][-1] == "demo_reset"
+    assert "return_requested" in [e["kind"] for e in kept["events"]]
+
+
+def test_opening_a_session_leaves_open_cases_alone(client):
+    h = login(client)
+    case = open_case(client, h)["case"]
+    h = login(client)  # every page load does this
+    assert client.get(f"/v1/me/cases/{case['id']}", headers=h).json()["state"] == "awaiting_approval"
+
+
 def test_partner_secrets_are_not_served(client):
     assert "adapter_secret" not in client.get("/sandbox/partner-secrets").text
 
