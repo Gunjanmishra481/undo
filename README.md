@@ -110,7 +110,33 @@ The URL must keep its `?query`: the tests swap the database name by matching `/p
 
 `Dockerfile` builds one image: the web app plus the API on port 8080. With no command it applies migrations and starts the API. `worker` starts the background worker. Any other command runs as given, for example `python -m undo.admin list-partners`.
 
+## Deploy to AWS
+
+`infra/` is an AWS CDK app (TypeScript) with one stack in Mumbai: CloudFront for HTTPS, a load balancer, one small Fargate task each for the API and the worker, RDS Postgres, Secrets Manager, eight CloudWatch alarms and a monthly budget alert. There is no NAT gateway. It costs about $73 a month, or $0.10 an hour, before tax.
+
+This stack runs the sandbox (`UNDO_SANDBOX=1`), so it must only ever hold synthetic data. A real partner needs a separate deployment with the sandbox off.
+
+You need Docker running and AWS credentials (`aws login`).
+
+```bash
+cd infra
+npm install
+echo '{"alertEmail": "you@example.com"}' > cdk.context.json   # gitignored: alarms and the budget alert go here
+npm test                # no AWS needed
+npm run bootstrap       # once per account and region
+npm run deploy          # prints SiteUrl; confirm the two AWS emails to receive alerts
+npm run destroy         # deletes everything, including the database, with no final snapshot
+```
+
+The site asks for a shared password: the user is `undo`, and the password is in `infra/.demo-password` (gitignored, made on first synth). The PWA files, signed-in API calls and the worker's signed sandbox calls don't need it.
+
+The sandbox bank is held in the API's memory. A redeploy or restart empties it while cases stay in Postgres, so start a fresh demo case afterwards.
+
+The budget alert covers the whole AWS account and only sends an email. It doesn't stop any spending. At this stack's cost, a $20 limit is reached around day 8.
+
+To run an admin command, start a one-off ECS task from the API task definition with the command as an override, for example `python -m undo.admin list-partners`.
+
 ## What's next
 
-- AWS production stack: RDS Postgres, ECS for the API and the worker, Secrets Manager, alarms, the Mumbai region.
+- Deploy the AWS stack and test PWA install behind the shared password.
 - Data retention: purge closed cases after the partner's retention period.

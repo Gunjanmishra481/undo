@@ -32,6 +32,7 @@ backend/undo/
   llm.py         offline templates or Amazon Bedrock; fill(); IST helpers
   documents.py   Ombudsman complaint + legal notice drafts (RB-IOS 2026 filing window)
   slip.py money.py security.py config.py models.py ops.py runtime.py worker.py admin.py
+  partner_secrets.py  partner secrets: DB columns (dev, tests) or Secrets Manager (UNDO_SECRET_STORE=aws)
   partners/      base.py (PartnerAdapter protocol), http.py (real partners), sandbox.py (SandboxBank)
   app.py         FastAPI: /v1/me/* (user JWT), /v1/cases + /v1/events (partner key), /v1/ops/* (staff JWT),
                  /sandbox/* (only with UNDO_SANDBOX=1); serves frontend/dist
@@ -40,6 +41,7 @@ backend/tests/       pytest; runs on SQLite, plus Postgres when reachable
 frontend/src/        React 19 + TS + Vite PWA: UserApp, Demo, Recipient, Ops, api.ts
 frontend/src/mock/   in-page API (server.ts, documents.ts) for the single-file phone preview
 docs/partner-api.md  the partner contract — update it whenever events, webhooks or endpoints change
+infra/               AWS CDK (TypeScript): one stack, lib/undo-stack.ts; demo password in lib/demo-password.ts
 ```
 
 ## Case states
@@ -54,7 +56,7 @@ Proposal kinds: `recover`, `escalate`, `documents`. Timers: `execute:<kind>`, `f
 ```bash
 # backend (Windows Git Bash: source .venv/Scripts/activate)
 cd backend && python -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
-python -m pytest -q                        # Postgres cases run if UNDO_TEST_PG is reachable
+python -m pytest -q                        # 48 tests; 81 with Postgres, if UNDO_TEST_PG is reachable (see README)
 UNDO_SANDBOX=1 UNDO_FOLLOWUP_SECONDS=60 python -m uvicorn undo.app:app --port 8000
 alembic upgrade head                       # production schema; dev/tests create tables directly
 python -m undo.admin create-partner ...    # see README
@@ -64,6 +66,12 @@ cd frontend && npm install
 npm run dev            # Vite on 5173, proxies /v1 /sandbox /api to :8000
 npm run build          # -> frontend/dist, served by the backend
 npm run build:preview  # -> dist-preview/preview.html, single file with the mock API
+
+# infra (needs Docker and AWS credentials to deploy; npm test needs neither)
+cd infra && npm install
+npm test
+npm run deploy         # needs infra/cdk.context.json with alertEmail (gitignored)
+npm run destroy        # everything, including the database, with no final snapshot
 ```
 
 Local URLs: `/` user app, `/demo` demo with the workflow panel, `/ops` ops console,
@@ -77,11 +85,16 @@ Local URLs: `/` user app, `/demo` demo with the workflow panel, `/ops` ops conso
 - When engine behaviour changes, mirror it in `frontend/src/mock/server.ts` so the phone preview matches.
 - Run the tests on both SQLite and Postgres before committing.
 - User-facing copy: plain, short sentences.
+- The sandbox bank lives in the API process. A separate worker runs with `UNDO_SANDBOX=0` and reaches it
+  through `UNDO_SANDBOX_URL`. Read partner secrets through the store (`store.get(partner)`), never the columns.
+- `infra/` keeps TypeScript on 5.x: ts-jest doesn't support 7 yet.
 
 ## Status
 
-Done: backend platform, PWA, ops console, phone preview, post-escalation documents.
-Next — Phase 4, AWS production stack: RDS Postgres, ECS for the API and a separate worker
-(`UNDO_INLINE_WORKER=0`, `python -m undo.worker`), Secrets Manager for partner secrets, CloudWatch alarms.
-App Runner is closed to new customers (since 30 April 2026); use ECS (Express Gateway Service or Fargate).
+Done: backend platform, PWA, ops console, phone preview, post-escalation documents, Phase 4 app changes
+and the CDK stack in `infra/` (synthesised and tested, not yet deployed).
+Next: deploy, verify a full case on the live URL, test PWA install on a real phone behind the shared password,
+and rehearse teardown. If the password breaks install, drop it and hide the sandbox admin sign-in button.
+The stack is a sandbox deployment for synthetic data only; a real partner needs its own with the sandbox off.
+App Runner is closed to new customers (since 30 April 2026), so the stack uses ECS on Fargate.
 Bedrock is one model option, not a requirement.

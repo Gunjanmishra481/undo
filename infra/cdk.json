@@ -1,0 +1,6 @@
+{
+  "app": "npx tsx bin/undo.ts",
+  "context": {
+    "monthlyBudgetUsd": 20
+  }
+}
