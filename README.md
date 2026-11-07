@@ -124,7 +124,7 @@ npm install
 echo '{"alertEmail": "you@example.com"}' > cdk.context.json   # gitignored: alarms and the budget alert go here
 npm test                # no AWS needed
 npm run bootstrap       # once per account and region
-npm run deploy          # prints SiteUrl; confirm the two AWS emails to receive alerts
+npm run deploy          # prints SiteUrl; confirm the AWS email to receive alarms
 npm run destroy         # deletes everything, including the database, with no final snapshot
 ```
 
